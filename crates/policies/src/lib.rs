@@ -343,18 +343,28 @@ impl<E: Environment + Clone, P: ActionPrior<E>> Policy<E> for GuidedMctsPolicy<P
             let mut sim = env.clone();
 
             while nodes[node_idx].untried.is_empty() && !nodes[node_idx].children.is_empty() {
-                let parent_sqrt = f64::from(nodes[node_idx].visits.max(1)).sqrt();
+                let parent = &nodes[node_idx];
+                let parent_visits = f64::from(parent.visits.max(1));
+                let parent_sqrt = parent_visits.sqrt();
                 let span = (score_max - score_min).max(1.0);
-                let mut best_child = nodes[node_idx].children[0];
+                let parent_norm_mean = if parent.visits > 0 && score_min.is_finite() {
+                    ((parent.value_sum / parent_visits) - score_min) / span
+                } else {
+                    0.5
+                };
+                // First Play Urgency (KataGo-style): unvisited children inherit a slightly
+                // discounted parent value instead of 0.0 so high-prior moves get explored first.
+                let fpu = (parent_norm_mean - 0.1).max(0.0);
+                let mut best_child = parent.children[0];
                 let mut best_puct = f64::NEG_INFINITY;
 
-                for &child_idx in &nodes[node_idx].children {
+                for &child_idx in &parent.children {
                     let child = &nodes[child_idx];
                     let visits = f64::from(child.visits);
                     let norm_mean = if child.visits > 0 && score_min.is_finite() {
                         ((child.value_sum / visits) - score_min) / span
                     } else {
-                        0.0
+                        fpu
                     };
                     let puct =
                         norm_mean + self.exploration_c * child.prior * parent_sqrt / (1.0 + visits);
