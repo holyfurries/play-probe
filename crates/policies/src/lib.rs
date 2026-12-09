@@ -55,59 +55,151 @@ impl<E: Environment + Clone> Policy<E> for CoverageGuidedPolicy {
     }
 }
 
-/// Flat Monte Carlo rollout policy for fast deterministic balance and exploit probing.
+/// Deterministic UCT (Upper Confidence Bound for Trees) MCTS policy.
+/// Uses dynamic score normalization so `exploration_c` works across any game's score scale.
 #[derive(Clone, Copy, Debug)]
 pub struct MctsPolicy {
-    pub rollouts_per_action: usize,
+    pub iterations: usize,
     pub rollout_depth_max: usize,
+    pub exploration_c: f64,
 }
 
 impl Default for MctsPolicy {
     fn default() -> Self {
         Self {
-            rollouts_per_action: 8,
-            rollout_depth_max: 16,
+            iterations: 64,
+            rollout_depth_max: 12,
+            exploration_c: std::f64::consts::SQRT_2,
         }
     }
 }
 
+struct UctNode<A> {
+    action_index: usize,
+    action: Option<A>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    untried: Vec<(usize, A)>,
+    visits: u32,
+    value_sum: f64,
+}
+
 impl<E: Environment + Clone> Policy<E> for MctsPolicy {
     fn select_action(&mut self, env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
-        let mut best_index = 0;
-        let mut best_mean = f64::NEG_INFINITY;
-        let mut rollout_actions = Vec::new();
+        debug_assert!(!actions.is_empty(), "actions must not be empty");
+        if actions.len() == 1 {
+            return 0;
+        }
 
-        for (index, action) in actions.iter().enumerate() {
-            let mut total_score = 0.0;
-            let rollouts = self.rollouts_per_action.max(1);
+        let iterations = self.iterations.max(actions.len());
+        let mut nodes = Vec::with_capacity(iterations + 1);
+        nodes.push(UctNode {
+            action_index: 0,
+            action: None,
+            parent: None,
+            children: Vec::new(),
+            untried: actions.iter().cloned().enumerate().collect(),
+            visits: 0,
+            value_sum: 0.0,
+        });
 
-            for _ in 0..rollouts {
-                let mut sim = env.clone();
-                sim.step(action);
+        let mut score_min = f64::INFINITY;
+        let mut score_max = f64::NEG_INFINITY;
+        let mut action_buf = Vec::new();
 
-                let mut depth = 0;
-                while depth < self.rollout_depth_max && !sim.is_terminal() {
-                    rollout_actions.clear();
-                    sim.legal_actions(&mut rollout_actions);
-                    if rollout_actions.is_empty() {
-                        break;
+        for _ in 0..iterations {
+            let mut node_idx = 0;
+            let mut sim = env.clone();
+
+            // 1. Selection
+            while nodes[node_idx].untried.is_empty() && !nodes[node_idx].children.is_empty() {
+                let parent_visits = f64::from(nodes[node_idx].visits.max(1));
+                let span = (score_max - score_min).max(1.0);
+                let mut best_child = nodes[node_idx].children[0];
+                let mut best_uct = f64::NEG_INFINITY;
+
+                for &child_idx in &nodes[node_idx].children {
+                    let child = &nodes[child_idx];
+                    let visits = f64::from(child.visits.max(1));
+                    let mean = child.value_sum / visits;
+                    let norm_mean = if score_min.is_finite() {
+                        (mean - score_min) / span
+                    } else {
+                        0.0
+                    };
+                    let uct = norm_mean + self.exploration_c * (parent_visits.ln() / visits).sqrt();
+                    if uct > best_uct {
+                        best_uct = uct;
+                        best_child = child_idx;
                     }
-                    let pick = rng.next_usize(rollout_actions.len());
-                    sim.step(&rollout_actions[pick]);
-                    depth += 1;
                 }
 
-                total_score += sim.score();
+                node_idx = best_child;
+                if let Some(ref action) = nodes[node_idx].action {
+                    sim.step(action);
+                }
             }
 
-            let mean = total_score / (rollouts as f64);
-            if mean > best_mean {
-                best_mean = mean;
-                best_index = index;
+            // 2. Expansion
+            if !sim.is_terminal() && !nodes[node_idx].untried.is_empty() {
+                let pick = rng.next_usize(nodes[node_idx].untried.len());
+                let (action_index, action) = nodes[node_idx].untried.swap_remove(pick);
+                sim.step(&action);
+
+                action_buf.clear();
+                if !sim.is_terminal() {
+                    sim.legal_actions(&mut action_buf);
+                }
+                let child_idx = nodes.len();
+                nodes.push(UctNode {
+                    action_index,
+                    action: Some(action),
+                    parent: Some(node_idx),
+                    children: Vec::new(),
+                    untried: action_buf.drain(..).enumerate().collect(),
+                    visits: 0,
+                    value_sum: 0.0,
+                });
+                nodes[node_idx].children.push(child_idx);
+                node_idx = child_idx;
+            }
+
+            // 3. Rollout
+            let mut depth = 0;
+            while depth < self.rollout_depth_max && !sim.is_terminal() {
+                action_buf.clear();
+                sim.legal_actions(&mut action_buf);
+                if action_buf.is_empty() {
+                    break;
+                }
+                let pick = rng.next_usize(action_buf.len());
+                sim.step(&action_buf[pick]);
+                depth += 1;
+            }
+            let reward = sim.score();
+            score_min = score_min.min(reward);
+            score_max = score_max.max(reward);
+
+            // 4. Backpropagation
+            let mut cur = Some(node_idx);
+            while let Some(idx) = cur {
+                nodes[idx].visits += 1;
+                nodes[idx].value_sum += reward;
+                cur = nodes[idx].parent;
             }
         }
 
-        best_index
+        let best_child = nodes[0]
+            .children
+            .iter()
+            .copied()
+            .max_by_key(|&c| nodes[c].visits)
+            .unwrap_or(0);
+        if best_child == 0 {
+            0
+        } else {
+            nodes[best_child].action_index
+        }
     }
 }
 
