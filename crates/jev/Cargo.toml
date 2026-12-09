@@ -1,0 +1,13 @@
+[package]
+name = "play-probe-jev"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TypeSafe System One (Jev) decision-model policy and MCTS prior for play-probe."
+
+[dependencies]
+jev = "0.1.2"
+play-probe-core.workspace = true
+play-probe-policies = { path = "../policies" }
