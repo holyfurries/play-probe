@@ -1,6 +1,7 @@
 *
 !*/
 !/.gitignore
+!/.github/workflows/ci.yml
 !/README.md
 !/Cargo.toml
 !/Cargo.lock

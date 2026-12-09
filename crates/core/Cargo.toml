@@ -9,3 +9,6 @@ description = "Game-agnostic deterministic environment, assertion, and campaign 
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
+hegeltest = "0.54.5"

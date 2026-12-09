@@ -1,0 +1,123 @@
+use hegel::{TestCase, generators as gs};
+use play_probe_core::{Assertions, Environment, SeedRng, replay_trace, shrink_trace};
+
+#[derive(Clone, Debug)]
+struct ThresholdEnv {
+    sum: i32,
+    steps: usize,
+    limit: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepAction {
+    Add(i32),
+    Noop,
+}
+
+impl Environment for ThresholdEnv {
+    type Action = StepAction;
+
+    fn from_seed(seed: u64) -> Self {
+        Self {
+            sum: 0,
+            steps: 0,
+            limit: 5 + (seed % 10) as i32,
+        }
+    }
+
+    fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+        out.push(StepAction::Noop);
+        out.push(StepAction::Add(1));
+        out.push(StepAction::Add(3));
+    }
+
+    fn step(&mut self, action: &Self::Action) {
+        if let StepAction::Add(delta) = *action {
+            self.sum = self.sum.saturating_add(delta);
+        }
+        self.steps += 1;
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.steps >= 64
+    }
+
+    fn score(&self) -> f64 {
+        f64::from(self.sum)
+    }
+
+    fn state_hash(&self) -> u64 {
+        ((self.sum as u64) << 16) ^ (self.steps as u64)
+    }
+}
+
+#[hegel::test]
+fn seed_rng_is_deterministic_and_bounded(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let bound = tc.draw(gs::integers::<usize>().min_value(1).max_value(1024));
+
+    let mut a = SeedRng::new(seed);
+    let mut b = SeedRng::new(seed);
+
+    for _ in 0..16 {
+        let va = a.next_usize(bound);
+        let vb = b.next_usize(bound);
+        assert_eq!(va, vb);
+        assert!(va < bound);
+
+        let fa = a.next_f64();
+        let fb = b.next_f64();
+        assert_eq!(fa.to_bits(), fb.to_bits());
+        assert!((0.0..1.0).contains(&fa));
+    }
+}
+
+#[hegel::test]
+fn assertions_always_and_sometimes_match_reference_model(tc: TestCase) {
+    let obs = tc.draw(gs::vecs(gs::booleans()).min_size(1).max_size(32));
+
+    let mut always_only = Assertions::default();
+    let mut sometimes_only = Assertions::default();
+    for &cond in &obs {
+        always_only.always("inv", cond);
+        sometimes_only.sometimes("reach", cond);
+    }
+
+    assert_eq!(always_only.is_passing(), obs.iter().all(|&b| b));
+    assert_eq!(sometimes_only.is_passing(), obs.iter().any(|&b| b));
+}
+
+#[hegel::test]
+fn shrink_trace_preserves_failure_and_never_grows(tc: TestCase) {
+    let seed = tc.draw(gs::integers::<u64>());
+    let raw = tc.draw(
+        gs::vecs(gs::integers::<u8>().min_value(0).max_value(2))
+            .min_size(1)
+            .max_size(24),
+    );
+    let actions: Vec<StepAction> = raw
+        .into_iter()
+        .map(|code| match code {
+            0 => StepAction::Noop,
+            1 => StepAction::Add(1),
+            _ => StepAction::Add(3),
+        })
+        .collect();
+
+    let mut check = |env: &ThresholdEnv, a: &mut Assertions| {
+        a.always("below_limit", env.sum < env.limit);
+    };
+
+    let (trace, failed) = replay_trace::<ThresholdEnv, _>(seed, &actions, &mut check);
+    if !failed {
+        return;
+    }
+
+    let shrunk = shrink_trace::<ThresholdEnv, _>(&trace, 128, &mut check);
+    assert!(shrunk.actions.len() <= trace.actions.len());
+
+    let (replayed, still_fails) =
+        replay_trace::<ThresholdEnv, _>(shrunk.seed, &shrunk.actions, &mut check);
+    assert!(still_fails);
+    assert_eq!(replayed.actions, shrunk.actions);
+}
