@@ -1,9 +1,13 @@
 //! TypeSafe System One (Jev) policy and PUCT prior for `play-probe`.
 //!
 //! Uses `TYPESAFE_API_KEY` via [`JevPolicy::from_env`], or a self-hosted System One
-//! backend via [`JevPolicy::local`].
+//! backend via [`JevPolicy::local`]. Enable the `async` feature for bounded
+//! concurrent multi-seed campaigns via [`run_async_campaign`].
 
-use jev::{State, TypeSafeClient, TypeSafeError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use jev::{ChoiceAnswer, State, TypeSafeClient, TypeSafeError};
 use play_probe_core::{Environment, Policy, SeedRng};
 use play_probe_policies::ActionPrior;
 
@@ -15,10 +19,14 @@ pub trait JevDescribe: Environment {
     fn describe_action(&self, action: &Self::Action) -> String;
 }
 
+/// Shared cache of `state_hash -> action priors` to avoid redundant API calls.
+pub type PriorCache = Arc<Mutex<HashMap<u64, Vec<f64>>>>;
+
 /// Policy and PUCT prior backed by TypeSafe's Jev System One API.
 pub struct JevPolicy {
     client: TypeSafeClient,
     instructions: String,
+    cache: PriorCache,
 }
 
 impl JevPolicy {
@@ -27,6 +35,7 @@ impl JevPolicy {
         Ok(Self {
             client: TypeSafeClient::from_env()?,
             instructions: instructions.into(),
+            cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -39,14 +48,25 @@ impl JevPolicy {
         Ok(Self {
             client: TypeSafeClient::local(endpoint, model)?,
             instructions: instructions.into(),
+            cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Shares an existing prior cache across policies or campaigns.
+    pub fn with_cache(mut self, cache: PriorCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub fn cache(&self) -> PriorCache {
+        Arc::clone(&self.cache)
     }
 
     fn query_choice<E: JevDescribe>(
         &self,
         env: &E,
         actions: &[E::Action],
-    ) -> Result<jev::ChoiceAnswer, TypeSafeError> {
+    ) -> Result<ChoiceAnswer, TypeSafeError> {
         let state = env.describe_state();
         let ids: Vec<String> = (0..actions.len()).map(|i| format!("a{i}")).collect();
         let labels: Vec<String> = actions.iter().map(|a| env.describe_action(a)).collect();
@@ -59,20 +79,40 @@ impl JevPolicy {
     }
 }
 
+fn priors_from_answer(answer: &ChoiceAnswer, action_count: usize) -> Vec<f64> {
+    let uniform = 1.0 / (action_count as f64);
+    (0..action_count)
+        .map(|i| {
+            let key = format!("a{i}");
+            answer
+                .probabilities
+                .get(&key)
+                .copied()
+                .unwrap_or(uniform)
+                .max(0.0)
+        })
+        .collect()
+}
+
+fn best_index_from_priors(priors: &[f64]) -> usize {
+    priors
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or(0, |(idx, _)| idx)
+}
+
 impl<E: JevDescribe> Policy<E> for JevPolicy {
     fn select_action(&mut self, env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
         debug_assert!(!actions.is_empty(), "actions must not be empty");
         if actions.len() == 1 {
             return 0;
         }
-        match self.query_choice(env, actions) {
-            Ok(answer) => answer
-                .choice
-                .strip_prefix('a')
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&i| i < actions.len())
-                .unwrap_or_else(|| rng.next_usize(actions.len())),
-            Err(_) => rng.next_usize(actions.len()),
+        let priors = self.action_priors(env, actions);
+        if priors.len() == actions.len() {
+            best_index_from_priors(&priors)
+        } else {
+            rng.next_usize(actions.len())
         }
     }
 }
@@ -80,20 +120,193 @@ impl<E: JevDescribe> Policy<E> for JevPolicy {
 impl<E: JevDescribe> ActionPrior<E> for JevPolicy {
     fn action_priors(&mut self, env: &E, actions: &[E::Action]) -> Vec<f64> {
         debug_assert!(!actions.is_empty(), "actions must not be empty");
+        let hash = env.state_hash();
+        if let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.get(&hash)
+            && cached.len() == actions.len()
+        {
+            return cached.clone();
+        }
+
         let uniform = 1.0 / (actions.len() as f64);
-        match self.query_choice(env, actions) {
-            Ok(answer) => (0..actions.len())
-                .map(|i| {
-                    let key = format!("a{i}");
-                    answer
-                        .probabilities
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(uniform)
-                        .max(0.0)
-                })
-                .collect(),
+        let priors = match self.query_choice(env, actions) {
+            Ok(answer) => priors_from_answer(&answer, actions.len()),
             Err(_) => vec![uniform; actions.len()],
+        };
+
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(hash, priors.clone());
+        }
+        priors
+    }
+}
+
+#[cfg(feature = "async")]
+pub mod concurrent {
+    use std::sync::Arc;
+
+    use jev::AsyncTypeSafeClient;
+    use play_probe_core::{
+        Assertions, CampaignConfig, CampaignReport, PropertyKind, SeedRng, Trace,
+    };
+    use tokio::sync::Semaphore;
+
+    use super::{JevDescribe, PriorCache, best_index_from_priors, priors_from_answer};
+
+    /// Runs a multi-seed campaign concurrently with bounded in-flight Jev API requests
+    /// and a shared `state_hash` prior cache.
+    pub async fn run_async_campaign<E, F>(
+        config: CampaignConfig,
+        client: Arc<AsyncTypeSafeClient>,
+        instructions: Arc<String>,
+        max_in_flight: usize,
+        cache: PriorCache,
+        check: Arc<F>,
+    ) -> CampaignReport<E::Action>
+    where
+        E: JevDescribe + Send + 'static,
+        E::Action: Send + 'static,
+        F: Fn(&E, &mut Assertions) + Send + Sync + 'static,
+    {
+        let semaphore = Arc::new(Semaphore::new(max_in_flight.max(1)));
+        let mut handles = Vec::with_capacity(config.seed_count as usize);
+
+        for offset in 0..config.seed_count {
+            let seed = config.seed_start.wrapping_add(offset);
+            let client = Arc::clone(&client);
+            let instructions = Arc::clone(&instructions);
+            let semaphore = Arc::clone(&semaphore);
+            let cache = Arc::clone(&cache);
+            let check = Arc::clone(&check);
+
+            handles.push(tokio::spawn(async move {
+                let mut env = E::from_seed(seed);
+                let mut rng = SeedRng::new(seed ^ 0xa076_1d64_78bd_642f);
+                let mut assertions = Assertions::default();
+                let mut trace_actions = Vec::new();
+                let mut actions_buf = Vec::new();
+
+                check(&env, &mut assertions);
+                let mut steps = 0;
+
+                while steps < config.max_steps_per_episode && !env.is_terminal() {
+                    actions_buf.clear();
+                    env.legal_actions(&mut actions_buf);
+                    if actions_buf.is_empty() {
+                        break;
+                    }
+
+                    let index = if actions_buf.len() == 1 {
+                        0
+                    } else {
+                        let hash = env.state_hash();
+                        let cached = cache
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&hash).cloned())
+                            .filter(|v| v.len() == actions_buf.len());
+
+                        let priors = if let Some(priors) = cached {
+                            priors
+                        } else {
+                            let state = env.describe_state();
+                            let ids: Vec<String> =
+                                (0..actions_buf.len()).map(|i| format!("a{i}")).collect();
+                            let labels: Vec<String> =
+                                actions_buf.iter().map(|a| env.describe_action(a)).collect();
+                            let criteria: Vec<(&str, &str)> = ids
+                                .iter()
+                                .zip(labels.iter())
+                                .map(|(id, label)| (id.as_str(), label.as_str()))
+                                .collect();
+
+                            let _permit = semaphore.acquire().await;
+                            let result = client.choose(&state, &instructions, &criteria).await;
+                            let computed = match result {
+                                Ok(answer) => priors_from_answer(&answer, actions_buf.len()),
+                                Err(_) => {
+                                    vec![1.0 / (actions_buf.len() as f64); actions_buf.len()]
+                                }
+                            };
+                            if let Ok(mut guard) = cache.lock() {
+                                guard.insert(hash, computed.clone());
+                            }
+                            computed
+                        };
+
+                        if priors.len() == actions_buf.len() {
+                            best_index_from_priors(&priors)
+                        } else {
+                            rng.next_usize(actions_buf.len())
+                        }
+                    };
+
+                    let chosen = actions_buf[index].clone();
+                    env.step(&chosen);
+                    trace_actions.push(chosen);
+                    steps += 1;
+                    check(&env, &mut assertions);
+                }
+
+                let score = env.score();
+                let failed = assertions
+                    .properties()
+                    .values()
+                    .any(|s| s.kind == PropertyKind::Always && s.failed_count > 0);
+                let trace = failed.then_some(Trace {
+                    seed,
+                    actions: trace_actions,
+                    terminal_score: score,
+                    steps,
+                });
+                (score, assertions, trace)
+            }));
+        }
+
+        let mut merged = Assertions::default();
+        let mut failing_traces = Vec::new();
+        let mut score_min = f64::INFINITY;
+        let mut score_max = f64::NEG_INFINITY;
+        let mut score_sum = 0.0;
+        let mut completed = 0_u64;
+
+        for handle in handles {
+            if let Ok((score, episode_assertions, trace)) = handle.await {
+                completed += 1;
+                score_min = score_min.min(score);
+                score_max = score_max.max(score);
+                score_sum += score;
+                for (name, stats) in episode_assertions.properties() {
+                    for _ in 0..stats.passed_count {
+                        match stats.kind {
+                            PropertyKind::Always => merged.always(name, true),
+                            PropertyKind::Sometimes => merged.sometimes(name, true),
+                        }
+                    }
+                    for _ in 0..stats.failed_count {
+                        match stats.kind {
+                            PropertyKind::Always => merged.always(name, false),
+                            PropertyKind::Sometimes => merged.sometimes(name, false),
+                        }
+                    }
+                }
+                if let Some(t) = trace {
+                    failing_traces.push(t);
+                }
+            }
+        }
+
+        CampaignReport {
+            episodes_run: completed,
+            assertions: merged,
+            failing_traces,
+            score_min: if completed > 0 { score_min } else { 0.0 },
+            score_max: if completed > 0 { score_max } else { 0.0 },
+            score_mean: if completed > 0 {
+                score_sum / (completed as f64)
+            } else {
+                0.0
+            },
         }
     }
 }

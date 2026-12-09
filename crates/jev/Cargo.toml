@@ -7,7 +7,12 @@ license.workspace = true
 repository.workspace = true
 description = "TypeSafe System One (Jev) decision-model policy and MCTS prior for play-probe."
 
+[features]
+default = []
+async = ["jev/async", "dep:tokio"]
+
 [dependencies]
 jev = "0.1.2"
 play-probe-core.workspace = true
 play-probe-policies = { path = "../policies" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"], optional = true }
