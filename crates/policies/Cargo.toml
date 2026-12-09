@@ -1,0 +1,11 @@
+[package]
+name = "play-probe-policies"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pluggable search and decision-model policies for play-probe."
+
+[dependencies]
+play-probe-core.workspace = true

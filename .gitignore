@@ -1,0 +1,16 @@
+*
+!*/
+!/.gitignore
+!/README.md
+!/Cargo.toml
+!/Cargo.lock
+!/flake.nix
+!/flake.lock
+!/rust-toolchain.toml
+!/crates/*/Cargo.toml
+!/crates/*/src/**/*.rs
+!/crates/*/tests/**/*.rs
+!/crates/*/examples/**/*.rs
+/.direnv/
+**/target/
+/result

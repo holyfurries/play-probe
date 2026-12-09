@@ -1,0 +1,11 @@
+[package]
+name = "play-probe-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Game-agnostic deterministic environment, assertion, and campaign runner for play-probe."
+
+[dependencies]
+serde.workspace = true

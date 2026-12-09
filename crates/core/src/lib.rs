@@ -1,0 +1,253 @@
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+use serde::{Deserialize, Serialize};
+
+/// Deterministic SplitMix64 PRNG for reproducible probing campaigns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedRng {
+    state: u64,
+}
+
+impl SeedRng {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_usize(&mut self, bound: usize) -> usize {
+        debug_assert!(bound > 0, "bound must be positive");
+        (self.next_u64() % (bound as u64)) as usize
+    }
+
+    pub fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+}
+
+/// Deterministic game or simulation environment under test.
+pub trait Environment: Sized {
+    type Action: Clone + Debug;
+
+    fn from_seed(seed: u64) -> Self;
+    fn legal_actions(&self, out: &mut Vec<Self::Action>);
+    fn step(&mut self, action: &Self::Action);
+    fn is_terminal(&self) -> bool;
+    fn score(&self) -> f64;
+    fn state_hash(&self) -> u64;
+}
+
+/// Pluggable agent policy that chooses an index into `actions`.
+pub trait Policy<E: Environment> {
+    fn on_episode_start(&mut self, _seed: u64) {}
+
+    fn select_action(&mut self, env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PropertyKind {
+    Always,
+    Sometimes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropertyStats {
+    pub kind: PropertyKind,
+    pub passed_count: u64,
+    pub failed_count: u64,
+}
+
+impl PropertyStats {
+    pub fn is_satisfied(&self) -> bool {
+        match self.kind {
+            PropertyKind::Always => self.failed_count == 0,
+            PropertyKind::Sometimes => self.passed_count > 0,
+        }
+    }
+}
+
+/// Antithesis-style assertion collector for `always` invariants and `sometimes` reachability.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Assertions {
+    properties: BTreeMap<String, PropertyStats>,
+}
+
+impl Assertions {
+    pub fn always(&mut self, name: &str, condition: bool) {
+        self.record(name, PropertyKind::Always, condition);
+    }
+
+    pub fn sometimes(&mut self, name: &str, condition: bool) {
+        self.record(name, PropertyKind::Sometimes, condition);
+    }
+
+    pub fn properties(&self) -> &BTreeMap<String, PropertyStats> {
+        &self.properties
+    }
+
+    pub fn is_passing(&self) -> bool {
+        self.properties.values().all(PropertyStats::is_satisfied)
+    }
+
+    fn record(&mut self, name: &str, kind: PropertyKind, condition: bool) {
+        let entry = self
+            .properties
+            .entry(name.to_owned())
+            .or_insert(PropertyStats {
+                kind,
+                passed_count: 0,
+                failed_count: 0,
+            });
+        debug_assert_eq!(entry.kind, kind, "property kind mismatch for {name}");
+        if condition {
+            entry.passed_count += 1;
+        } else {
+            entry.failed_count += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Trace<A> {
+    pub seed: u64,
+    pub actions: Vec<A>,
+    pub terminal_score: f64,
+    pub steps: usize,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CampaignConfig {
+    pub seed_start: u64,
+    pub seed_count: u64,
+    pub max_steps_per_episode: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CampaignReport<A> {
+    pub episodes_run: u64,
+    pub assertions: Assertions,
+    pub failing_traces: Vec<Trace<A>>,
+    pub score_min: f64,
+    pub score_max: f64,
+    pub score_mean: f64,
+}
+
+impl<A> CampaignReport<A> {
+    pub fn is_passing(&self) -> bool {
+        self.assertions.is_passing() && self.failing_traces.is_empty()
+    }
+}
+
+/// Runs a deterministic multi-seed campaign, checking properties after every step.
+pub fn run_campaign<E, P, F>(
+    config: &CampaignConfig,
+    policy: &mut P,
+    mut check: F,
+) -> CampaignReport<E::Action>
+where
+    E: Environment,
+    P: Policy<E>,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut assertions = Assertions::default();
+    let mut failing_traces = Vec::new();
+    let mut actions_buf = Vec::new();
+    let mut score_min = f64::INFINITY;
+    let mut score_max = f64::NEG_INFINITY;
+    let mut score_sum = 0.0;
+
+    for offset in 0..config.seed_count {
+        let seed = config.seed_start.wrapping_add(offset);
+        let mut env = E::from_seed(seed);
+        let mut rng = SeedRng::new(seed ^ 0xa076_1d64_78bd_642f);
+        let mut trace_actions = Vec::new();
+        let mut episode_failed = false;
+
+        policy.on_episode_start(seed);
+
+        let before_failures = total_always_failures(&assertions);
+        check(&env, &mut assertions);
+        if total_always_failures(&assertions) > before_failures {
+            episode_failed = true;
+        }
+
+        let mut steps = 0;
+        while steps < config.max_steps_per_episode && !env.is_terminal() {
+            actions_buf.clear();
+            env.legal_actions(&mut actions_buf);
+            if actions_buf.is_empty() {
+                break;
+            }
+
+            let index = policy.select_action(&env, &actions_buf, &mut rng);
+            debug_assert!(
+                index < actions_buf.len(),
+                "policy returned out-of-bounds action"
+            );
+            let chosen = actions_buf[index].clone();
+            env.step(&chosen);
+            trace_actions.push(chosen);
+            steps += 1;
+
+            let prev_failures = total_always_failures(&assertions);
+            check(&env, &mut assertions);
+            if total_always_failures(&assertions) > prev_failures {
+                episode_failed = true;
+            }
+        }
+
+        let score = env.score();
+        score_min = score_min.min(score);
+        score_max = score_max.max(score);
+        score_sum += score;
+
+        if episode_failed {
+            failing_traces.push(Trace {
+                seed,
+                actions: trace_actions,
+                terminal_score: score,
+                steps,
+            });
+        }
+    }
+
+    let score_mean = if config.seed_count > 0 {
+        score_sum / (config.seed_count as f64)
+    } else {
+        0.0
+    };
+
+    CampaignReport {
+        episodes_run: config.seed_count,
+        assertions,
+        failing_traces,
+        score_min: if config.seed_count > 0 {
+            score_min
+        } else {
+            0.0
+        },
+        score_max: if config.seed_count > 0 {
+            score_max
+        } else {
+            0.0
+        },
+        score_mean,
+    }
+}
+
+fn total_always_failures(assertions: &Assertions) -> u64 {
+    assertions
+        .properties()
+        .values()
+        .filter(|s| s.kind == PropertyKind::Always)
+        .map(|s| s.failed_count)
+        .sum()
+}
