@@ -243,6 +243,95 @@ where
     }
 }
 
+/// Replays a recorded action sequence on a fresh environment from `seed`.
+/// Returns the resulting trace and whether any `always` invariant failed.
+pub fn replay_trace<E, F>(
+    seed: u64,
+    actions: &[E::Action],
+    check: &mut F,
+) -> (Trace<E::Action>, bool)
+where
+    E: Environment,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed(seed);
+    let mut assertions = Assertions::default();
+    let mut executed = Vec::with_capacity(actions.len());
+
+    check(&env, &mut assertions);
+    for action in actions {
+        if env.is_terminal() {
+            break;
+        }
+        env.step(action);
+        executed.push(action.clone());
+        check(&env, &mut assertions);
+        if total_always_failures(&assertions) > 0 {
+            break;
+        }
+    }
+
+    let failed = total_always_failures(&assertions) > 0;
+    let steps = executed.len();
+    let trace = Trace {
+        seed,
+        actions: executed,
+        terminal_score: env.score(),
+        steps,
+    };
+    (trace, failed)
+}
+
+/// Shrinks a failing trace to a shorter subsequence that still violates an `always` invariant.
+pub fn shrink_trace<E, F>(
+    trace: &Trace<E::Action>,
+    max_attempts: usize,
+    check: &mut F,
+) -> Trace<E::Action>
+where
+    E: Environment,
+    F: FnMut(&E, &mut Assertions),
+{
+    let (mut best, mut failed) = replay_trace::<E, F>(trace.seed, &trace.actions, check);
+    if !failed || best.actions.is_empty() {
+        return best;
+    }
+
+    let mut attempts = 0;
+    let mut chunk_size = best.actions.len().div_ceil(2);
+    while chunk_size >= 1 && attempts < max_attempts {
+        let mut improved = false;
+        let mut start = 0;
+        while start < best.actions.len() && attempts < max_attempts {
+            let end = (start + chunk_size).min(best.actions.len());
+            let mut candidate = Vec::with_capacity(best.actions.len() - (end - start));
+            candidate.extend_from_slice(&best.actions[..start]);
+            candidate.extend_from_slice(&best.actions[end..]);
+
+            attempts += 1;
+            let (replayed, still_fails) = replay_trace::<E, F>(trace.seed, &candidate, check);
+            if still_fails && replayed.actions.len() < best.actions.len() {
+                best = replayed;
+                failed = true;
+                improved = true;
+                break;
+            }
+            start = end;
+        }
+
+        if !improved {
+            if chunk_size == 1 {
+                break;
+            }
+            chunk_size /= 2;
+        }
+    }
+
+    debug_assert!(failed, "shrunk trace must preserve failure");
+    debug_assert!(best.actions.len() <= trace.actions.len());
+    best
+}
+
 fn total_always_failures(assertions: &Assertions) -> u64 {
     assertions
         .properties()
