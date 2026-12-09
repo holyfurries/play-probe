@@ -7,7 +7,8 @@ Inspired by Antithesis-style simulation testing (`always` / `sometimes` assertio
 ## Workspace
 
 - `crates/core` (`play-probe-core`): `Environment` trait, seeded PRNG, `always` / `sometimes` assertion tracking, trace recording, and campaign runner.
-- `crates/policies` (`play-probe-policies`): `Policy` trait with `RandomPolicy`, `CoverageGuidedPolicy`, `MctsPolicy`, and `DecisionModelPolicy`.
+- `crates/policies` (`play-probe-policies`): `RandomPolicy`, normalized UCT `MctsPolicy`, and `ActionPrior` / PUCT `GuidedMctsPolicy`.
+- `crates/jev` (`play-probe-jev`): opt-in TypeSafe System One (Jev) policy, PUCT prior with `state_hash` caching, and optional `async` concurrent campaign runner.
 
 ## Checks
 
