@@ -10,6 +10,46 @@ impl<E: Environment> Policy<E> for RandomPolicy {
     }
 }
 
+/// Skill and curiosity presets for `MctsPolicy` and `GuidedMctsPolicy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchProfile {
+    /// Low search budget and shallow rollouts (approximates a casual player).
+    Casual,
+    /// Medium search budget with standard UCT exploration.
+    Balanced,
+    /// High search budget and deeper rollouts (min-maxer / exploit hunter).
+    Optimizer,
+    /// High exploration constant to probe under-visited lines and edge cases.
+    Explorer,
+}
+
+impl SearchProfile {
+    pub const ALL: [Self; 4] = [
+        Self::Casual,
+        Self::Balanced,
+        Self::Optimizer,
+        Self::Explorer,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Casual => "Casual",
+            Self::Balanced => "Balanced",
+            Self::Optimizer => "Optimizer",
+            Self::Explorer => "Explorer",
+        }
+    }
+
+    pub fn params(self) -> (usize, usize, f64) {
+        match self {
+            Self::Casual => (12, 4, 1.0),
+            Self::Balanced => (48, 10, std::f64::consts::SQRT_2),
+            Self::Optimizer => (128, 16, std::f64::consts::SQRT_2),
+            Self::Explorer => (64, 10, 2.5),
+        }
+    }
+}
+
 /// Deterministic UCT (Upper Confidence Bound for Trees) MCTS policy.
 /// Uses dynamic score normalization so `exploration_c` works across any game's score scale.
 #[derive(Clone, Copy, Debug)]
@@ -19,13 +59,20 @@ pub struct MctsPolicy {
     pub exploration_c: f64,
 }
 
+impl MctsPolicy {
+    pub fn from_profile(profile: SearchProfile) -> Self {
+        let (iterations, rollout_depth_max, exploration_c) = profile.params();
+        Self {
+            iterations,
+            rollout_depth_max,
+            exploration_c,
+        }
+    }
+}
+
 impl Default for MctsPolicy {
     fn default() -> Self {
-        Self {
-            iterations: 64,
-            rollout_depth_max: 12,
-            exploration_c: std::f64::consts::SQRT_2,
-        }
+        Self::from_profile(SearchProfile::Balanced)
     }
 }
 
@@ -173,11 +220,16 @@ pub struct GuidedMctsPolicy<P> {
 
 impl<P> GuidedMctsPolicy<P> {
     pub fn new(prior: P) -> Self {
+        Self::with_profile(prior, SearchProfile::Balanced)
+    }
+
+    pub fn with_profile(prior: P, profile: SearchProfile) -> Self {
+        let (iterations, rollout_depth_max, exploration_c) = profile.params();
         Self {
             prior,
-            iterations: 48,
-            rollout_depth_max: 10,
-            exploration_c: std::f64::consts::SQRT_2,
+            iterations,
+            rollout_depth_max,
+            exploration_c,
         }
     }
 }

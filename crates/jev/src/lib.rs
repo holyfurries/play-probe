@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jev::{ChoiceAnswer, State, TypeSafeClient, TypeSafeError};
-use play_probe_core::{Environment, Policy, SeedRng};
+use play_probe_core::{
+    Assertions, CampaignConfig, CampaignReport, Environment, Policy, SeedRng, run_campaign,
+};
 use play_probe_policies::ActionPrior;
 
 pub use jev;
@@ -18,6 +20,80 @@ pub use jev;
 pub trait JevDescribe: Environment {
     fn describe_state(&self) -> State;
     fn describe_action(&self, action: &Self::Action) -> String;
+}
+
+/// Player personality / playstyle framing appended to Jev's decision instructions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playstyle {
+    pub name: String,
+    pub directive: String,
+}
+
+impl Playstyle {
+    pub fn custom(name: impl Into<String>, directive: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            directive: directive.into(),
+        }
+    }
+
+    pub fn aggressive() -> Self {
+        Self::custom(
+            "Aggressive",
+            "Playstyle: Aggressive. Favor high-tempo offense, early pressure, and taking risks for immediate advantage.",
+        )
+    }
+
+    pub fn defensive() -> Self {
+        Self::custom(
+            "Defensive",
+            "Playstyle: Defensive. Favor safety, survival, risk reduction, and reliable defenses over risky plays.",
+        )
+    }
+
+    pub fn balanced() -> Self {
+        Self::custom(
+            "Balanced",
+            "Playstyle: Balanced. Weigh short-term safety and long-term scaling evenly.",
+        )
+    }
+
+    pub fn greedy() -> Self {
+        Self::custom(
+            "Greedy",
+            "Playstyle: Greedy. Maximize long-term economy, scaling, and high-ceiling combos even at short-term risk.",
+        )
+    }
+
+    pub fn format_instructions(&self, base_instructions: &str) -> String {
+        format!("{base_instructions} {}", self.directive)
+    }
+}
+
+/// Named campaign reports returned by [`run_playstyle_cohort`].
+pub type CohortReports<A> = Vec<(String, CampaignReport<A>)>;
+
+/// Runs a cohort of playstyles on the same seeds under a shared `RequestBudget`.
+/// Each playstyle keeps its own `PriorCache` so different personas never reuse each other's priors.
+pub fn run_playstyle_cohort<E, F>(
+    config: &CampaignConfig,
+    base_instructions: &str,
+    playstyles: &[Playstyle],
+    budget: RequestBudget,
+    mut check: F,
+) -> Result<CohortReports<E::Action>, TypeSafeError>
+where
+    E: JevDescribe,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut results = Vec::with_capacity(playstyles.len());
+    for style in playstyles {
+        let mut policy = JevPolicy::from_env(style.format_instructions(base_instructions))?
+            .with_budget(budget.clone());
+        let report = run_campaign::<E, _, _>(config, &mut policy, &mut check);
+        results.push((style.name.clone(), report));
+    }
+    Ok(results)
 }
 
 /// Shared cache of `state_hash -> action priors` to avoid redundant API calls.
