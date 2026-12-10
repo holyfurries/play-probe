@@ -145,6 +145,30 @@ impl<A> CampaignReport<A> {
     pub fn is_passing(&self) -> bool {
         self.assertions.is_passing() && self.failing_traces.is_empty()
     }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error>
+    where
+        A: Serialize,
+    {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error>
+    where
+        A: for<'de> Deserialize<'de>,
+    {
+        serde_json::from_str(json)
+    }
+
+    /// Exports per-seed scores as CSV (`seed,score`).
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from("seed,score\n");
+        for &(seed, score) in &self.episode_scores {
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "{seed},{score}");
+        }
+        out
+    }
 }
 
 /// Matched-seed A/B comparison between a baseline (`a`) and variant (`b`) campaign.
@@ -159,6 +183,23 @@ pub struct AbComparison {
     pub b_wins: usize,
     pub a_wins: usize,
     pub ties: usize,
+}
+
+impl AbComparison {
+    pub fn format_summary(&self, baseline_name: &str, variant_name: &str) -> String {
+        format!(
+            "{variant_name} vs {baseline_name} ({} matched seeds): mean {:+.2} ({:.2} -> {:.2}), delta [{:+.2}, {:+.2}], W/L/T {}/{}/{}",
+            self.matched_seeds,
+            self.mean_delta,
+            self.mean_a,
+            self.mean_b,
+            self.delta_min,
+            self.delta_max,
+            self.b_wins,
+            self.a_wins,
+            self.ties,
+        )
+    }
 }
 
 /// Compares two campaigns on their shared seeds (`b - a`).
@@ -313,6 +354,99 @@ where
             0.0
         },
         score_mean,
+        episode_scores,
+    }
+}
+
+/// Runs a deterministic multi-seed campaign across `worker_count` OS threads using
+/// `std::thread::scope`, merging results in seed order for bit-for-bit determinism.
+pub fn run_campaign_parallel<E, P, PF, F>(
+    config: &CampaignConfig,
+    worker_count: usize,
+    policy_factory: PF,
+    check: F,
+) -> CampaignReport<E::Action>
+where
+    E: Environment,
+    E::Action: Send,
+    P: Policy<E>,
+    PF: Fn() -> P + Sync,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    let workers = worker_count.max(1).min(config.seed_count.max(1) as usize);
+    if workers <= 1 || config.seed_count <= 1 {
+        let mut policy = policy_factory();
+        return run_campaign::<E, P, _>(config, &mut policy, |e, a| check(e, a));
+    }
+
+    let total = config.seed_count as usize;
+    let chunk_size = total.div_ceil(workers);
+    let mut chunk_reports: Vec<CampaignReport<E::Action>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for start_idx in (0..total).step_by(chunk_size) {
+            let count = (total - start_idx).min(chunk_size) as u64;
+            let sub_config = CampaignConfig {
+                seed_start: config.seed_start.wrapping_add(start_idx as u64),
+                seed_count: count,
+                max_steps_per_episode: config.max_steps_per_episode,
+            };
+            let pf = &policy_factory;
+            let chk = &check;
+            handles.push(s.spawn(move || {
+                let mut policy = pf();
+                run_campaign::<E, P, _>(&sub_config, &mut policy, |e, a| chk(e, a))
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("campaign worker thread panicked"))
+            .collect()
+    });
+
+    let mut merged_assertions = Assertions::default();
+    let mut failing_traces = Vec::new();
+    let mut episode_scores = Vec::with_capacity(total);
+    let mut score_min = f64::INFINITY;
+    let mut score_max = f64::NEG_INFINITY;
+    let mut score_sum = 0.0;
+    let mut episodes_run = 0_u64;
+
+    for sub in chunk_reports.drain(..) {
+        episodes_run += sub.episodes_run;
+        for (name, stats) in sub.assertions.properties() {
+            for _ in 0..stats.passed_count {
+                match stats.kind {
+                    PropertyKind::Always => merged_assertions.always(name, true),
+                    PropertyKind::Sometimes => merged_assertions.sometimes(name, true),
+                }
+            }
+            for _ in 0..stats.failed_count {
+                match stats.kind {
+                    PropertyKind::Always => merged_assertions.always(name, false),
+                    PropertyKind::Sometimes => merged_assertions.sometimes(name, false),
+                }
+            }
+        }
+        failing_traces.extend(sub.failing_traces);
+        for (seed, score) in sub.episode_scores {
+            score_min = score_min.min(score);
+            score_max = score_max.max(score);
+            score_sum += score;
+            episode_scores.push((seed, score));
+        }
+    }
+
+    CampaignReport {
+        episodes_run,
+        assertions: merged_assertions,
+        failing_traces,
+        score_min: if episodes_run > 0 { score_min } else { 0.0 },
+        score_max: if episodes_run > 0 { score_max } else { 0.0 },
+        score_mean: if episodes_run > 0 {
+            score_sum / (episodes_run as f64)
+        } else {
+            0.0
+        },
         episode_scores,
     }
 }

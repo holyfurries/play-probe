@@ -764,6 +764,7 @@ version = "0.1.0"
 dependencies = [
  "hegeltest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -780,6 +781,7 @@ dependencies = [
 name = "play-probe-policies"
 version = "0.1.0"
 dependencies = [
+ "hegeltest",
  "play-probe-core",
 ]
 

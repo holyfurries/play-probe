@@ -9,3 +9,6 @@ description = "Pluggable search and decision-model policies for play-probe."
 
 [dependencies]
 play-probe-core.workspace = true
+
+[dev-dependencies]
+hegeltest = "0.54.5"

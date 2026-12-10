@@ -1,0 +1,126 @@
+use hegel::{TestCase, generators as gs};
+use play_probe_core::{CampaignConfig, Environment, run_campaign, run_campaign_parallel};
+use play_probe_policies::{ActionPrior, GuidedMctsPolicy, MctsPolicy, RandomPolicy};
+
+#[derive(Clone, Debug)]
+struct BranchEnv {
+    value: i32,
+    steps: usize,
+    branch_factor: usize,
+    target: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeltaAction(i32);
+
+impl Environment for BranchEnv {
+    type Action = DeltaAction;
+
+    fn from_seed(seed: u64) -> Self {
+        Self {
+            value: 0,
+            steps: 0,
+            branch_factor: 2 + (seed % 4) as usize,
+            target: 4 + (seed % 7) as i32,
+        }
+    }
+
+    fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+        for i in 0..self.branch_factor {
+            out.push(DeltaAction((i as i32) - 1));
+        }
+    }
+
+    fn step(&mut self, action: &Self::Action) {
+        self.value = self.value.saturating_add(action.0);
+        self.steps += 1;
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.steps >= 5
+    }
+
+    fn score(&self) -> f64 {
+        -((self.value - self.target).abs() as f64)
+    }
+
+    fn state_hash(&self) -> u64 {
+        ((self.value as u64) << 16) ^ (self.steps as u64)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct UniformPrior;
+
+impl ActionPrior<BranchEnv> for UniformPrior {
+    fn action_priors(&mut self, _env: &BranchEnv, actions: &[DeltaAction]) -> Vec<f64> {
+        vec![1.0 / (actions.len() as f64); actions.len()]
+    }
+}
+
+#[hegel::test]
+fn mcts_is_deterministic_and_parallel_matches_serial(tc: TestCase) {
+    let seed_start = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let seed_count = tc.draw(gs::integers::<u64>().min_value(1).max_value(6));
+    let iterations = tc.draw(gs::integers::<usize>().min_value(4).max_value(16));
+
+    let config = CampaignConfig {
+        seed_start,
+        seed_count,
+        max_steps_per_episode: 8,
+    };
+
+    let mut serial_policy = MctsPolicy {
+        iterations,
+        rollout_depth_max: 6,
+        exploration_c: std::f64::consts::SQRT_2,
+    };
+    let serial = run_campaign::<BranchEnv, _, _>(&config, &mut serial_policy, |env, a| {
+        a.always("steps_bounded", env.steps <= 5);
+    });
+
+    let parallel = run_campaign_parallel::<BranchEnv, _, _, _>(
+        &config,
+        2,
+        || MctsPolicy {
+            iterations,
+            rollout_depth_max: 6,
+            exploration_c: std::f64::consts::SQRT_2,
+        },
+        |env, a| {
+            a.always("steps_bounded", env.steps <= 5);
+        },
+    );
+
+    assert_eq!(serial.episode_scores, parallel.episode_scores);
+    assert_eq!(serial.score_mean.to_bits(), parallel.score_mean.to_bits());
+}
+
+#[hegel::test]
+fn guided_mcts_with_uniform_prior_is_deterministic(tc: TestCase) {
+    let seed_start = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let iterations = tc.draw(gs::integers::<usize>().min_value(4).max_value(16));
+
+    let config = CampaignConfig {
+        seed_start,
+        seed_count: 3,
+        max_steps_per_episode: 8,
+    };
+
+    let mut a = GuidedMctsPolicy::new(UniformPrior);
+    a.iterations = iterations;
+    a.rollout_depth_max = 6;
+
+    let mut b = GuidedMctsPolicy::new(UniformPrior);
+    b.iterations = iterations;
+    b.rollout_depth_max = 6;
+
+    let rep_a = run_campaign::<BranchEnv, _, _>(&config, &mut a, |_, _| {});
+    let rep_b = run_campaign::<BranchEnv, _, _>(&config, &mut b, |_, _| {});
+
+    assert_eq!(rep_a.episode_scores, rep_b.episode_scores);
+
+    let mut rand_pol = RandomPolicy;
+    let rand_rep = run_campaign::<BranchEnv, _, _>(&config, &mut rand_pol, |_, _| {});
+    assert_eq!(rand_rep.episode_scores.len(), 3);
+}

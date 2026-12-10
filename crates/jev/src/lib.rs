@@ -223,15 +223,18 @@ pub mod concurrent {
     };
     use tokio::sync::Semaphore;
 
-    use super::{JevDescribe, PriorCache, best_index_from_priors, priors_from_answer};
+    use super::{
+        JevDescribe, PriorCache, RequestBudget, best_index_from_priors, priors_from_answer,
+    };
 
-    /// Runs a multi-seed campaign concurrently with bounded in-flight Jev API requests
-    /// and a shared `state_hash` prior cache.
+    /// Runs a multi-seed campaign concurrently with bounded in-flight Jev API requests,
+    /// a shared `RequestBudget` cap, and a shared `state_hash` prior cache.
     pub async fn run_async_campaign<E, F>(
         config: CampaignConfig,
         client: Arc<AsyncTypeSafeClient>,
         instructions: Arc<String>,
         max_in_flight: usize,
+        budget: RequestBudget,
         cache: PriorCache,
         check: Arc<F>,
     ) -> CampaignReport<E::Action>
@@ -248,6 +251,7 @@ pub mod concurrent {
             let client = Arc::clone(&client);
             let instructions = Arc::clone(&instructions);
             let semaphore = Arc::clone(&semaphore);
+            let budget = budget.clone();
             let cache = Arc::clone(&cache);
             let check = Arc::clone(&check);
 
@@ -280,6 +284,8 @@ pub mod concurrent {
 
                         let priors = if let Some(priors) = cached {
                             priors
+                        } else if !budget.try_acquire() {
+                            vec![1.0 / (actions_buf.len() as f64); actions_buf.len()]
                         } else {
                             let state = env.describe_state();
                             let ids: Vec<String> =
