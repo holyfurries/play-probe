@@ -138,11 +138,82 @@ pub struct CampaignReport<A> {
     pub score_min: f64,
     pub score_max: f64,
     pub score_mean: f64,
+    pub episode_scores: Vec<(u64, f64)>,
 }
 
 impl<A> CampaignReport<A> {
     pub fn is_passing(&self) -> bool {
         self.assertions.is_passing() && self.failing_traces.is_empty()
+    }
+}
+
+/// Matched-seed A/B comparison between a baseline (`a`) and variant (`b`) campaign.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AbComparison {
+    pub matched_seeds: usize,
+    pub mean_a: f64,
+    pub mean_b: f64,
+    pub mean_delta: f64,
+    pub delta_min: f64,
+    pub delta_max: f64,
+    pub b_wins: usize,
+    pub a_wins: usize,
+    pub ties: usize,
+}
+
+/// Compares two campaigns on their shared seeds (`b - a`).
+pub fn compare_campaigns<A, B>(
+    baseline: &CampaignReport<A>,
+    variant: &CampaignReport<B>,
+) -> AbComparison {
+    let base_map: BTreeMap<u64, f64> = baseline.episode_scores.iter().copied().collect();
+    let mut matched = 0_usize;
+    let mut sum_a = 0.0;
+    let mut sum_b = 0.0;
+    let mut delta_min = f64::INFINITY;
+    let mut delta_max = f64::NEG_INFINITY;
+    let mut b_wins = 0_usize;
+    let mut a_wins = 0_usize;
+    let mut ties = 0_usize;
+
+    for &(seed, score_b) in &variant.episode_scores {
+        if let Some(&score_a) = base_map.get(&seed) {
+            let delta = score_b - score_a;
+            matched += 1;
+            sum_a += score_a;
+            sum_b += score_b;
+            delta_min = delta_min.min(delta);
+            delta_max = delta_max.max(delta);
+            if delta > f64::EPSILON {
+                b_wins += 1;
+            } else if delta < -f64::EPSILON {
+                a_wins += 1;
+            } else {
+                ties += 1;
+            }
+        }
+    }
+
+    let (mean_a, mean_b, mean_delta, delta_min, delta_max) = if matched > 0 {
+        let n = matched as f64;
+        let ma = sum_a / n;
+        let mb = sum_b / n;
+        (ma, mb, mb - ma, delta_min, delta_max)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+
+    debug_assert_eq!(b_wins + a_wins + ties, matched);
+    AbComparison {
+        matched_seeds: matched,
+        mean_a,
+        mean_b,
+        mean_delta,
+        delta_min,
+        delta_max,
+        b_wins,
+        a_wins,
+        ties,
     }
 }
 
@@ -159,6 +230,7 @@ where
 {
     let mut assertions = Assertions::default();
     let mut failing_traces = Vec::new();
+    let mut episode_scores = Vec::with_capacity(config.seed_count as usize);
     let mut actions_buf = Vec::new();
     let mut score_min = f64::INFINITY;
     let mut score_max = f64::NEG_INFINITY;
@@ -205,6 +277,7 @@ where
         }
 
         let score = env.score();
+        episode_scores.push((seed, score));
         score_min = score_min.min(score);
         score_max = score_max.max(score);
         score_sum += score;
@@ -240,6 +313,7 @@ where
             0.0
         },
         score_mean,
+        episode_scores,
     }
 }
 

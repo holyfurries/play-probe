@@ -5,6 +5,7 @@
 //! concurrent multi-seed campaigns via [`run_async_campaign`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jev::{ChoiceAnswer, State, TypeSafeClient, TypeSafeError};
@@ -22,11 +23,61 @@ pub trait JevDescribe: Environment {
 /// Shared cache of `state_hash -> action priors` to avoid redundant API calls.
 pub type PriorCache = Arc<Mutex<HashMap<u64, Vec<f64>>>>;
 
+/// Shared request budget counter so paid API usage can be hard-capped.
+#[derive(Clone, Debug, Default)]
+pub struct RequestBudget {
+    used: Arc<AtomicUsize>,
+    max_requests: Option<usize>,
+}
+
+impl RequestBudget {
+    pub fn unlimited() -> Self {
+        Self::default()
+    }
+
+    pub fn capped(max_requests: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            max_requests: Some(max_requests),
+        }
+    }
+
+    /// Atomically reserves one request slot. Returns `false` once `max_requests` is reached.
+    pub fn try_acquire(&self) -> bool {
+        let Some(limit) = self.max_requests else {
+            self.used.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        let mut current = self.used.load(Ordering::Relaxed);
+        while current < limit {
+            match self.used.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+        false
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn max_requests(&self) -> Option<usize> {
+        self.max_requests
+    }
+}
+
 /// Policy and PUCT prior backed by TypeSafe's Jev System One API.
 pub struct JevPolicy {
     client: TypeSafeClient,
     instructions: String,
     cache: PriorCache,
+    budget: RequestBudget,
 }
 
 impl JevPolicy {
@@ -36,6 +87,7 @@ impl JevPolicy {
             client: TypeSafeClient::from_env()?,
             instructions: instructions.into(),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            budget: RequestBudget::unlimited(),
         })
     }
 
@@ -49,6 +101,7 @@ impl JevPolicy {
             client: TypeSafeClient::local(endpoint, model)?,
             instructions: instructions.into(),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            budget: RequestBudget::unlimited(),
         })
     }
 
@@ -58,8 +111,24 @@ impl JevPolicy {
         self
     }
 
+    /// Applies a hard cap on outbound Jev API requests. Once exhausted, the policy
+    /// falls back to uniform priors without making further network calls.
+    pub fn with_max_requests(mut self, max_requests: usize) -> Self {
+        self.budget = RequestBudget::capped(max_requests);
+        self
+    }
+
+    pub fn with_budget(mut self, budget: RequestBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
     pub fn cache(&self) -> PriorCache {
         Arc::clone(&self.cache)
+    }
+
+    pub fn requests_used(&self) -> usize {
+        self.budget.used()
     }
 
     fn query_choice<E: JevDescribe>(
@@ -129,6 +198,9 @@ impl<E: JevDescribe> ActionPrior<E> for JevPolicy {
         }
 
         let uniform = 1.0 / (actions.len() as f64);
+        if !self.budget.try_acquire() {
+            return vec![uniform; actions.len()];
+        }
         let priors = match self.query_choice(env, actions) {
             Ok(answer) => priors_from_answer(&answer, actions.len()),
             Err(_) => vec![uniform; actions.len()],
@@ -259,20 +331,22 @@ pub mod concurrent {
                     terminal_score: score,
                     steps,
                 });
-                (score, assertions, trace)
+                (seed, score, assertions, trace)
             }));
         }
 
         let mut merged = Assertions::default();
         let mut failing_traces = Vec::new();
+        let mut episode_scores = Vec::with_capacity(config.seed_count as usize);
         let mut score_min = f64::INFINITY;
         let mut score_max = f64::NEG_INFINITY;
         let mut score_sum = 0.0;
         let mut completed = 0_u64;
 
         for handle in handles {
-            if let Ok((score, episode_assertions, trace)) = handle.await {
+            if let Ok((seed, score, episode_assertions, trace)) = handle.await {
                 completed += 1;
+                episode_scores.push((seed, score));
                 score_min = score_min.min(score);
                 score_max = score_max.max(score);
                 score_sum += score;
@@ -307,6 +381,7 @@ pub mod concurrent {
             } else {
                 0.0
             },
+            episode_scores,
         }
     }
 }

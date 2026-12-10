@@ -1,5 +1,7 @@
 use hegel::{TestCase, generators as gs};
-use play_probe_core::{Assertions, Environment, SeedRng, replay_trace, shrink_trace};
+use play_probe_core::{
+    Assertions, CampaignReport, Environment, SeedRng, compare_campaigns, replay_trace, shrink_trace,
+};
 
 #[derive(Clone, Debug)]
 struct ThresholdEnv {
@@ -120,4 +122,55 @@ fn shrink_trace_preserves_failure_and_never_grows(tc: TestCase) {
         replay_trace::<ThresholdEnv, _>(shrunk.seed, &shrunk.actions, &mut check);
     assert!(still_fails);
     assert_eq!(replayed.actions, shrunk.actions);
+}
+
+#[hegel::test]
+fn ab_comparison_tracks_matched_seed_deltas(tc: TestCase) {
+    let raw_a = tc.draw(
+        gs::vecs(gs::integers::<i16>().min_value(-1000).max_value(1000))
+            .min_size(1)
+            .max_size(32),
+    );
+    let raw_b = tc.draw(
+        gs::vecs(gs::integers::<i16>().min_value(-1000).max_value(1000))
+            .min_size(1)
+            .max_size(32),
+    );
+    let expected_matched = raw_a.len().min(raw_b.len());
+
+    let scores_a: Vec<(u64, f64)> = raw_a
+        .iter()
+        .enumerate()
+        .map(|(i, &a)| (i as u64, f64::from(a)))
+        .collect();
+    let scores_b: Vec<(u64, f64)> = raw_b
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (i as u64, f64::from(b)))
+        .collect();
+
+    let report_a: CampaignReport<()> = CampaignReport {
+        episodes_run: scores_a.len() as u64,
+        assertions: Assertions::default(),
+        failing_traces: Vec::new(),
+        score_min: 0.0,
+        score_max: 0.0,
+        score_mean: 0.0,
+        episode_scores: scores_a,
+    };
+    let report_b: CampaignReport<()> = CampaignReport {
+        episodes_run: scores_b.len() as u64,
+        assertions: Assertions::default(),
+        failing_traces: Vec::new(),
+        score_min: 0.0,
+        score_max: 0.0,
+        score_mean: 0.0,
+        episode_scores: scores_b,
+    };
+
+    let cmp = compare_campaigns(&report_a, &report_b);
+    assert_eq!(cmp.matched_seeds, expected_matched);
+    assert_eq!(cmp.b_wins + cmp.a_wins + cmp.ties, expected_matched);
+    assert!(cmp.delta_min <= cmp.mean_delta + 1e-9);
+    assert!(cmp.mean_delta <= cmp.delta_max + 1e-9);
 }
