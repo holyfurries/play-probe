@@ -179,7 +179,7 @@ fn ab_comparison_tracks_matched_seed_deltas(tc: TestCase) {
 
 #[test]
 fn coverage_counts_episodes_not_observations() {
-    use play_probe_core::{CampaignConfig, Outcome, Policy, run_campaign_parallel};
+    use play_probe_core::{CampaignConfig, Outcome, Policy, run_campaign_parallel_with};
     struct Wait;
     impl Policy<ThresholdEnv> for Wait {
         fn select_action(&mut self, _: &ThresholdEnv, _: &[StepAction], _: &mut SeedRng) -> usize {
@@ -187,19 +187,24 @@ fn coverage_counts_episodes_not_observations() {
         }
     }
     for workers in [1, 3] {
-        let report = run_campaign_parallel::<ThresholdEnv, _, _, _>(
+        let report = run_campaign_parallel_with::<ThresholdEnv, _>(
             &CampaignConfig {
                 seed_start: 0,
                 seed_count: 4,
                 max_steps_per_episode: 5,
             },
             workers,
+            |seed| ThresholdEnv {
+                sum: 42,
+                ..ThresholdEnv::from_seed(seed)
+            },
             || Wait,
             |env, a| {
                 a.sometimes("early", env.limit < 7);
                 a.always("started", env.steps > 0);
             },
         );
+        assert_eq!(report.score_mean, 42.0);
         assert_eq!(report.coverage("early"), 2);
         assert_eq!(report.count(Outcome::Timeout), 4);
         assert_eq!(report.failing_traces.len(), 4);

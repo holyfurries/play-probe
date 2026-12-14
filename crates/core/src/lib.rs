@@ -426,13 +426,22 @@ pub fn compare_campaigns<A, B>(
 pub fn run_campaign<E, P, F>(
     config: &CampaignConfig,
     policy: &mut P,
-    mut check: F,
+    check: F,
 ) -> CampaignReport<E::Action>
 where
     E: Environment,
     P: Policy<E>,
     F: FnMut(&E, &mut Assertions),
 {
+    run_with(config, policy, check, &E::from_seed)
+}
+
+fn run_with<E: Environment>(
+    config: &CampaignConfig,
+    policy: &mut impl Policy<E>,
+    mut check: impl FnMut(&E, &mut Assertions),
+    start: &impl Fn(u64) -> E,
+) -> CampaignReport<E::Action> {
     let mut merged = Assertions::default();
     let mut episodes = Vec::new();
     let mut failing_traces = Vec::new();
@@ -444,7 +453,7 @@ where
 
     for offset in 0..config.seed_count {
         let seed = config.seed_start.wrapping_add(offset);
-        let mut env = E::from_seed(seed);
+        let mut env = start(seed);
         let mut rng = SeedRng::new(seed ^ 0xa076_1d64_78bd_642f);
         let mut trace_actions = Vec::new();
         let mut assertions = Assertions::default();
@@ -531,10 +540,25 @@ where
     PF: Fn() -> P + Sync,
     F: Fn(&E, &mut Assertions) + Sync,
 {
+    run_campaign_parallel_with(config, worker_count, E::from_seed, policy_factory, check)
+}
+
+/// Use a scenario-specific initializer without global settings. Keep the same
+/// initializer for replay: a seed identifies a trace only within its scenario.
+pub fn run_campaign_parallel_with<E: Environment, P: Policy<E>>(
+    config: &CampaignConfig,
+    worker_count: usize,
+    start: impl Fn(u64) -> E + Sync,
+    policy_factory: impl Fn() -> P + Sync,
+    check: impl Fn(&E, &mut Assertions) + Sync,
+) -> CampaignReport<E::Action>
+where
+    E::Action: Send,
+{
     let workers = worker_count.max(1).min(config.seed_count.max(1) as usize);
     if workers <= 1 || config.seed_count <= 1 {
         let mut policy = policy_factory();
-        return run_campaign::<E, P, _>(config, &mut policy, |e, a| check(e, a));
+        return run_with(config, &mut policy, check, &start);
     }
 
     let total = config.seed_count as usize;
@@ -550,9 +574,10 @@ where
             };
             let pf = &policy_factory;
             let chk = &check;
+            let init = &start;
             handles.push(s.spawn(move || {
                 let mut policy = pf();
-                run_campaign::<E, P, _>(&sub_config, &mut policy, |e, a| chk(e, a))
+                run_with(&sub_config, &mut policy, chk, init)
             }));
         }
         handles
