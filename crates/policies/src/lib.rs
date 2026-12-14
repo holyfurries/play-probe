@@ -1,3 +1,5 @@
+pub mod search;
+
 use play_probe_core::{Environment, Policy, SeedRng};
 
 /// Uniformly selects among legal actions (baseline and fast fuzzer).

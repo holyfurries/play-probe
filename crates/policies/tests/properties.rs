@@ -124,3 +124,43 @@ fn guided_mcts_with_uniform_prior_is_deterministic(tc: TestCase) {
     let rand_rep = run_campaign::<BranchEnv, _, _>(&config, &mut rand_pol, |_, _| {});
     assert_eq!(rand_rep.episode_scores.len(), 3);
 }
+
+#[test]
+fn solve_extends_a_replayed_prefix_with_a_different_policy() {
+    use play_probe_core::{Policy, SeedRng};
+    use play_probe_policies::search::{Budget, solve};
+    struct Move(usize);
+    impl Policy<BranchEnv> for Move {
+        fn select_action(&mut self, _: &BranchEnv, _: &[DeltaAction], _: &mut SeedRng) -> usize {
+            self.0
+        }
+    }
+    let mut next = 0;
+    let result = solve(
+        2,
+        Budget {
+            attempts: 2,
+            steps_per_attempt: 5,
+            checkpoint_interval: 2,
+            cells: 1,
+        },
+        |_| {
+            next += 1;
+            Move(next)
+        },
+        |e: &BranchEnv| ((), -(e.steps as i64)),
+        |e| e.steps == 5 && e.value == 3,
+    )
+    .unwrap();
+    assert_eq!(result.replayed_steps, 2);
+    assert_eq!(
+        result.trace.actions,
+        [
+            DeltaAction(0),
+            DeltaAction(0),
+            DeltaAction(1),
+            DeltaAction(1),
+            DeltaAction(1)
+        ]
+    );
+}
