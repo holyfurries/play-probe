@@ -103,18 +103,53 @@ pub type PriorCache = Arc<Mutex<HashMap<u64, Vec<f64>>>>;
 #[derive(Clone, Debug, Default)]
 pub struct RequestBudget {
     used: Arc<AtomicUsize>,
+    stats: Arc<Mutex<RequestStats>>,
     max_requests: Option<usize>,
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub struct RequestStats {
+    pub successes: usize,
+    pub errors: usize,
+    pub cache_hits: usize,
+    pub exhausted: usize,
+    pub latency_ms: u128,
+}
+impl RequestStats {
+    pub fn fallbacks(&self) -> usize {
+        self.errors + self.exhausted
+    }
+    pub fn require_clean(&self) {
+        assert!(
+            self.successes > 0 && self.fallbacks() == 0,
+            "invalid Jev campaign: {self:?}"
+        );
+    }
+}
 impl RequestBudget {
+    pub fn stats(&self) -> RequestStats {
+        *self.stats.lock().unwrap()
+    }
+    fn hit(&self) {
+        self.stats.lock().unwrap().cache_hits += 1;
+    }
+    fn record(&self, start: std::time::Instant, ok: bool) {
+        let mut stats = self.stats.lock().unwrap();
+        stats.latency_ms += start.elapsed().as_millis();
+        if ok {
+            stats.successes += 1;
+        } else {
+            stats.errors += 1;
+        }
+    }
     pub fn unlimited() -> Self {
         Self::default()
     }
 
     pub fn capped(max_requests: usize) -> Self {
         Self {
-            used: Arc::new(AtomicUsize::new(0)),
             max_requests: Some(max_requests),
+            ..Self::default()
         }
     }
 
@@ -136,6 +171,7 @@ impl RequestBudget {
                 Err(actual) => current = actual,
             }
         }
+        self.stats.lock().unwrap().exhausted += 1;
         false
     }
 
@@ -270,6 +306,7 @@ impl<E: JevDescribe> ActionPrior<E> for JevPolicy {
             && let Some(cached) = guard.get(&hash)
             && cached.len() == actions.len()
         {
+            self.budget.hit();
             return cached.clone();
         }
 
@@ -277,9 +314,12 @@ impl<E: JevDescribe> ActionPrior<E> for JevPolicy {
         if !self.budget.try_acquire() {
             return vec![uniform; actions.len()];
         }
-        let priors = match self.query_choice(env, actions) {
+        let start = std::time::Instant::now();
+        let answer = self.query_choice(env, actions);
+        self.budget.record(start, answer.is_ok());
+        let priors = match answer {
             Ok(answer) => priors_from_answer(&answer, actions.len()),
-            Err(_) => vec![uniform; actions.len()],
+            Err(_) => return vec![uniform; actions.len()],
         };
 
         if let Ok(mut guard) = self.cache.lock() {
@@ -295,7 +335,7 @@ pub mod concurrent {
 
     use jev::AsyncTypeSafeClient;
     use play_probe_core::{
-        Assertions, CampaignConfig, CampaignReport, PropertyKind, SeedRng, Trace,
+        Assertions, CampaignConfig, CampaignReport, Episode, PropertyKind, SeedRng,
     };
     use tokio::sync::Semaphore;
 
@@ -359,6 +399,7 @@ pub mod concurrent {
                             .filter(|v| v.len() == actions_buf.len());
 
                         let priors = if let Some(priors) = cached {
+                            budget.hit();
                             priors
                         } else if !budget.try_acquire() {
                             vec![1.0 / (actions_buf.len() as f64); actions_buf.len()]
@@ -375,14 +416,17 @@ pub mod concurrent {
                                 .collect();
 
                             let _permit = semaphore.acquire().await;
+                            let start = std::time::Instant::now();
                             let result = client.choose(&state, &instructions, &criteria).await;
+                            budget.record(start, result.is_ok());
+                            let valid = result.is_ok();
                             let computed = match result {
                                 Ok(answer) => priors_from_answer(&answer, actions_buf.len()),
                                 Err(_) => {
                                     vec![1.0 / (actions_buf.len() as f64); actions_buf.len()]
                                 }
                             };
-                            if let Ok(mut guard) = cache.lock() {
+                            if valid && let Ok(mut guard) = cache.lock() {
                                 guard.insert(hash, computed.clone());
                             }
                             computed
@@ -402,21 +446,18 @@ pub mod concurrent {
                     check(&env, &mut assertions);
                 }
 
-                let score = env.score();
-                let failed = assertions
-                    .properties()
-                    .values()
-                    .any(|s| s.kind == PropertyKind::Always && s.failed_count > 0);
-                let trace = failed.then_some(Trace {
+                let episode = Episode::finish(
+                    &env,
                     seed,
-                    actions: trace_actions,
-                    terminal_score: score,
-                    steps,
-                });
-                (seed, score, assertions, trace)
+                    trace_actions,
+                    &assertions,
+                    config.max_steps_per_episode,
+                );
+                (episode, assertions)
             }));
         }
 
+        let mut episodes = Vec::new();
         let mut merged = Assertions::default();
         let mut failing_traces = Vec::new();
         let mut episode_scores = Vec::with_capacity(config.seed_count as usize);
@@ -426,33 +467,26 @@ pub mod concurrent {
         let mut completed = 0_u64;
 
         for handle in handles {
-            if let Ok((seed, score, episode_assertions, trace)) = handle.await {
-                completed += 1;
-                episode_scores.push((seed, score));
-                score_min = score_min.min(score);
-                score_max = score_max.max(score);
-                score_sum += score;
-                for (name, stats) in episode_assertions.properties() {
-                    for _ in 0..stats.passed_count {
-                        match stats.kind {
-                            PropertyKind::Always => merged.always(name, true),
-                            PropertyKind::Sometimes => merged.sometimes(name, true),
-                        }
-                    }
-                    for _ in 0..stats.failed_count {
-                        match stats.kind {
-                            PropertyKind::Always => merged.always(name, false),
-                            PropertyKind::Sometimes => merged.sometimes(name, false),
-                        }
-                    }
-                }
-                if let Some(t) = trace {
-                    failing_traces.push(t);
-                }
+            let (episode, episode_assertions) = handle.await.expect("interrupted Jev campaign");
+            let seed = episode.trace.seed;
+            let score = episode.trace.terminal_score;
+            completed += 1;
+            episode_scores.push((seed, score));
+            score_min = score_min.min(score);
+            score_max = score_max.max(score);
+            score_sum += score;
+            if episode_assertions
+                .properties()
+                .values()
+                .any(|s| s.kind == PropertyKind::Always && s.failed_count > 0)
+            {
+                failing_traces.push(episode.trace.clone());
             }
+            episodes.push(episode);
+            merged.merge(episode_assertions);
         }
-
         CampaignReport {
+            episodes,
             episodes_run: completed,
             assertions: merged,
             failing_traces,

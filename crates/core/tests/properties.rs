@@ -150,6 +150,7 @@ fn ab_comparison_tracks_matched_seed_deltas(tc: TestCase) {
         .collect();
 
     let report_a: CampaignReport<()> = CampaignReport {
+        episodes: vec![],
         episodes_run: scores_a.len() as u64,
         assertions: Assertions::default(),
         failing_traces: Vec::new(),
@@ -159,6 +160,7 @@ fn ab_comparison_tracks_matched_seed_deltas(tc: TestCase) {
         episode_scores: scores_a,
     };
     let report_b: CampaignReport<()> = CampaignReport {
+        episodes: vec![],
         episodes_run: scores_b.len() as u64,
         assertions: Assertions::default(),
         failing_traces: Vec::new(),
@@ -173,4 +175,35 @@ fn ab_comparison_tracks_matched_seed_deltas(tc: TestCase) {
     assert_eq!(cmp.b_wins + cmp.a_wins + cmp.ties, expected_matched);
     assert!(cmp.delta_min <= cmp.mean_delta + 1e-9);
     assert!(cmp.mean_delta <= cmp.delta_max + 1e-9);
+}
+
+#[test]
+fn coverage_counts_episodes_not_observations() {
+    use play_probe_core::{CampaignConfig, Outcome, Policy, run_campaign_parallel};
+    struct Wait;
+    impl Policy<ThresholdEnv> for Wait {
+        fn select_action(&mut self, _: &ThresholdEnv, _: &[StepAction], _: &mut SeedRng) -> usize {
+            0
+        }
+    }
+    for workers in [1, 3] {
+        let report = run_campaign_parallel::<ThresholdEnv, _, _, _>(
+            &CampaignConfig {
+                seed_start: 0,
+                seed_count: 4,
+                max_steps_per_episode: 5,
+            },
+            workers,
+            || Wait,
+            |env, a| {
+                a.sometimes("early", env.limit < 7);
+                a.always("started", env.steps > 0);
+            },
+        );
+        assert_eq!(report.coverage("early"), 2);
+        assert_eq!(report.count(Outcome::Timeout), 4);
+        assert_eq!(report.failing_traces.len(), 4);
+        assert_eq!(report.episodes[3].trace.seed, 3);
+        assert_eq!(report.episodes[3].trace.actions.len(), 5);
+    }
 }

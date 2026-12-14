@@ -43,6 +43,72 @@ pub trait Environment: Sized {
     fn is_terminal(&self) -> bool;
     fn score(&self) -> f64;
     fn state_hash(&self) -> u64;
+    fn outcome(&self) -> Outcome {
+        Outcome::Terminal
+    }
+    fn metrics(&self) -> BTreeMap<String, f64> {
+        BTreeMap::new()
+    }
+    fn end_reason(&self) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Win,
+    Loss,
+    Terminal,
+    Timeout,
+    NoActions,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Episode<A> {
+    pub trace: Trace<A>,
+    pub outcome: Outcome,
+    pub reason: Option<String>,
+    pub metrics: BTreeMap<String, f64>,
+    pub reached: Vec<String>,
+    pub final_hash: u64,
+}
+impl<A> Episode<A> {
+    pub fn finish<E: Environment<Action = A>>(
+        env: &E,
+        seed: u64,
+        actions: Vec<A>,
+        assertions: &Assertions,
+        limit: usize,
+    ) -> Self {
+        let steps = actions.len();
+        let outcome = if env.is_terminal() {
+            env.outcome()
+        } else if steps == limit {
+            Outcome::Timeout
+        } else {
+            Outcome::NoActions
+        };
+        let reached = assertions
+            .properties()
+            .iter()
+            .filter(|(_, s)| s.kind == PropertyKind::Sometimes && s.is_satisfied())
+            .map(|(name, _)| name.clone())
+            .collect();
+        Self {
+            trace: Trace {
+                seed,
+                actions,
+                steps,
+                terminal_score: env.score(),
+            },
+            outcome,
+            reason: env.end_reason(),
+            metrics: env.metrics(),
+            reached,
+            final_hash: env.state_hash(),
+        }
+    }
 }
 
 /// Pluggable agent policy that chooses an index into `actions`.
@@ -81,6 +147,18 @@ pub struct Assertions {
 }
 
 impl Assertions {
+    pub fn merge(&mut self, other: Self) {
+        for (name, stats) in other.properties {
+            self.properties
+                .entry(name)
+                .and_modify(|total| {
+                    assert_eq!(total.kind, stats.kind);
+                    total.passed_count += stats.passed_count;
+                    total.failed_count += stats.failed_count;
+                })
+                .or_insert(stats);
+        }
+    }
     pub fn always(&mut self, name: &str, condition: bool) {
         self.record(name, PropertyKind::Always, condition);
     }
@@ -132,6 +210,8 @@ pub struct CampaignConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CampaignReport<A> {
+    #[serde(default = "Vec::new")]
+    pub episodes: Vec<Episode<A>>,
     pub episodes_run: u64,
     pub assertions: Assertions,
     pub failing_traces: Vec<Trace<A>>,
@@ -142,6 +222,58 @@ pub struct CampaignReport<A> {
 }
 
 impl<A> CampaignReport<A> {
+    pub fn mean_metric(&self, key: &str) -> Option<f64> {
+        if self.episodes.is_empty() {
+            return None;
+        }
+        let total = self
+            .episodes
+            .iter()
+            .try_fold(0.0, |sum, e| Some(sum + e.metrics.get(key)?))?;
+        Some(total / self.episodes.len() as f64)
+    }
+    pub fn coverage(&self, name: &str) -> usize {
+        self.episodes
+            .iter()
+            .filter(|e| e.reached.iter().any(|n| n == name))
+            .count()
+    }
+    pub fn count(&self, outcome: Outcome) -> usize {
+        self.episodes
+            .iter()
+            .filter(|e| e.outcome == outcome)
+            .count()
+    }
+    pub fn metrics_csv(&self) -> String {
+        use std::fmt::Write;
+        let keys: std::collections::BTreeSet<_> = self
+            .episodes
+            .iter()
+            .flat_map(|e| e.metrics.keys())
+            .collect();
+        let mut out = String::from("seed,score,steps,outcome");
+        for key in &keys {
+            write!(out, ",\"{}\"", key.replace('"', "\"\"")).unwrap();
+        }
+        out.push('\n');
+        for e in &self.episodes {
+            write!(
+                out,
+                "{},{},{},{:?}",
+                e.trace.seed, e.trace.terminal_score, e.trace.steps, e.outcome
+            )
+            .unwrap();
+            for key in &keys {
+                out.push(',');
+                if let Some(v) = e.metrics.get(*key) {
+                    write!(out, "{v}").unwrap();
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     pub fn is_passing(&self) -> bool {
         self.assertions.is_passing() && self.failing_traces.is_empty()
     }
@@ -174,6 +306,10 @@ impl<A> CampaignReport<A> {
 /// Matched-seed A/B comparison between a baseline (`a`) and variant (`b`) campaign.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AbComparison {
+    #[serde(default)]
+    pub win_rate_delta: Option<f64>,
+    #[serde(default)]
+    pub metric_deltas: BTreeMap<String, f64>,
     pub matched_seeds: usize,
     pub mean_a: f64,
     pub mean_b: f64,
@@ -245,7 +381,35 @@ pub fn compare_campaigns<A, B>(
     };
 
     debug_assert_eq!(b_wins + a_wins + ties, matched);
+    let base: BTreeMap<_, _> = baseline
+        .episodes
+        .iter()
+        .map(|e| (e.trace.seed, e))
+        .collect();
+    let mut wins = 0.0;
+    let mut deltas: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut pairs = 0;
+    for b in &variant.episodes {
+        let Some(a) = base.get(&b.trace.seed) else {
+            continue;
+        };
+        pairs += 1;
+        wins += f64::from(b.outcome == Outcome::Win) - f64::from(a.outcome == Outcome::Win);
+        for (key, v) in &b.metrics {
+            if let Some(old) = a.metrics.get(key) {
+                let d = deltas.entry(key.clone()).or_default();
+                d.0 += v - old;
+                d.1 += 1;
+            }
+        }
+    }
     AbComparison {
+        win_rate_delta: (pairs > 0).then(|| wins / pairs as f64),
+        metric_deltas: deltas
+            .into_iter()
+            .filter(|(_, (_, n))| *n == pairs)
+            .map(|(key, (sum, n))| (key, sum / n as f64))
+            .collect(),
         matched_seeds: matched,
         mean_a,
         mean_b,
@@ -269,7 +433,8 @@ where
     P: Policy<E>,
     F: FnMut(&E, &mut Assertions),
 {
-    let mut assertions = Assertions::default();
+    let mut merged = Assertions::default();
+    let mut episodes = Vec::new();
     let mut failing_traces = Vec::new();
     let mut episode_scores = Vec::with_capacity(config.seed_count as usize);
     let mut actions_buf = Vec::new();
@@ -282,16 +447,9 @@ where
         let mut env = E::from_seed(seed);
         let mut rng = SeedRng::new(seed ^ 0xa076_1d64_78bd_642f);
         let mut trace_actions = Vec::new();
-        let mut episode_failed = false;
-
+        let mut assertions = Assertions::default();
         policy.on_episode_start(seed);
-
-        let before_failures = total_always_failures(&assertions);
         check(&env, &mut assertions);
-        if total_always_failures(&assertions) > before_failures {
-            episode_failed = true;
-        }
-
         let mut steps = 0;
         while steps < config.max_steps_per_episode && !env.is_terminal() {
             actions_buf.clear();
@@ -310,27 +468,26 @@ where
             trace_actions.push(chosen);
             steps += 1;
 
-            let prev_failures = total_always_failures(&assertions);
             check(&env, &mut assertions);
-            if total_always_failures(&assertions) > prev_failures {
-                episode_failed = true;
-            }
         }
-
-        let score = env.score();
+        let episode = Episode::finish(
+            &env,
+            seed,
+            trace_actions,
+            &assertions,
+            config.max_steps_per_episode,
+        );
+        let score = episode.trace.terminal_score;
         episode_scores.push((seed, score));
         score_min = score_min.min(score);
         score_max = score_max.max(score);
         score_sum += score;
 
-        if episode_failed {
-            failing_traces.push(Trace {
-                seed,
-                actions: trace_actions,
-                terminal_score: score,
-                steps,
-            });
+        if total_always_failures(&assertions) > 0 {
+            failing_traces.push(episode.trace.clone());
         }
+        merged.merge(assertions);
+        episodes.push(episode);
     }
 
     let score_mean = if config.seed_count > 0 {
@@ -341,7 +498,8 @@ where
 
     CampaignReport {
         episodes_run: config.seed_count,
-        assertions,
+        episodes,
+        assertions: merged,
         failing_traces,
         score_min: if config.seed_count > 0 {
             score_min
@@ -403,6 +561,7 @@ where
             .collect()
     });
 
+    let mut episodes = Vec::new();
     let mut merged_assertions = Assertions::default();
     let mut failing_traces = Vec::new();
     let mut episode_scores = Vec::with_capacity(total);
@@ -413,20 +572,8 @@ where
 
     for sub in chunk_reports.drain(..) {
         episodes_run += sub.episodes_run;
-        for (name, stats) in sub.assertions.properties() {
-            for _ in 0..stats.passed_count {
-                match stats.kind {
-                    PropertyKind::Always => merged_assertions.always(name, true),
-                    PropertyKind::Sometimes => merged_assertions.sometimes(name, true),
-                }
-            }
-            for _ in 0..stats.failed_count {
-                match stats.kind {
-                    PropertyKind::Always => merged_assertions.always(name, false),
-                    PropertyKind::Sometimes => merged_assertions.sometimes(name, false),
-                }
-            }
-        }
+        episodes.extend(sub.episodes);
+        merged_assertions.merge(sub.assertions);
         failing_traces.extend(sub.failing_traces);
         for (seed, score) in sub.episode_scores {
             score_min = score_min.min(score);
@@ -438,6 +585,7 @@ where
 
     CampaignReport {
         episodes_run,
+        episodes,
         assertions: merged_assertions,
         failing_traces,
         score_min: if episodes_run > 0 { score_min } else { 0.0 },
