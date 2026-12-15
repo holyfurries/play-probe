@@ -10,6 +10,20 @@ Inspired by Antithesis-style simulation testing (`always` / `sometimes` assertio
 - `crates/policies` (`play-probe-policies`): `RandomPolicy`, normalized UCT `MctsPolicy`, and `ActionPrior` / PUCT `GuidedMctsPolicy`.
 - `crates/jev` (`play-probe-jev`): opt-in TypeSafe System One (Jev) policy, PUCT prior with `state_hash` caching, and optional `async` concurrent campaign runner.
 
+## Policy training
+
+Use `play_probe_policies::evolution::Evolution::train` with an optional starting
+weight array and a deterministic fitness function. Higher scores win. Each
+candidate should play the same training seeds, with fresh state per episode.
+The optimizer retains the top quarter, adds a fresh random candidate, and
+mutates survivors. The first history entry is the best initial candidate.
+
+Use weights as policy parameters or pass them to `evolution::choose` to rank
+one feature row per legal action. Supply only observations available at decision
+time. Save the final weights with the adapter's feature schema and test on
+separate seeds after training. See `crates/policies/tests/properties.rs` for a
+small example that produces the same result with one or three workers.
+
 ## Checks
 
 ```sh

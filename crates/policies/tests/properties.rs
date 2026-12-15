@@ -164,3 +164,39 @@ fn solve_extends_a_replayed_prefix_with_a_different_policy() {
         ]
     );
 }
+
+#[test]
+fn evolution_repeats_across_worker_counts_and_keeps_the_best() {
+    use play_probe_policies::evolution::{Evolution, choose};
+    let run = |workers| {
+        Evolution {
+            seed: 42,
+            population: 12,
+            generations: 8,
+            workers,
+        }
+        .train(Some([0, 0]), |weights| {
+            let mut env = BranchEnv::from_seed(3);
+            let mut actions = Vec::new();
+            while !env.is_terminal() {
+                actions.clear();
+                env.legal_actions(&mut actions);
+                let index = choose(
+                    weights,
+                    actions
+                        .iter()
+                        .map(|a| [a.0 as i16, (env.target - env.value - a.0).abs() as i16]),
+                )
+                .unwrap();
+                env.step(&actions[index]);
+            }
+            -(env.target - env.value).abs()
+        })
+    };
+    let history = run(1);
+    assert_eq!(history, run(3));
+    assert!(history.windows(2).all(|p| p[0].fitness <= p[1].fitness));
+    assert_eq!(history.last().unwrap().fitness, 0);
+    assert_eq!(choose(&[0], [[1], [2]]), Some(0));
+    assert_eq!(choose(&[1], []), None);
+}

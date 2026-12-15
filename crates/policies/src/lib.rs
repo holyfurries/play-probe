@@ -1,3 +1,4 @@
+pub mod evolution;
 pub mod search;
 
 use play_probe_core::{Environment, Policy, SeedRng};
