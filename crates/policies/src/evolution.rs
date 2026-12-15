@@ -226,6 +226,29 @@ pub struct Decision<const F: usize, const K: usize> {
     pub utility: [i64; K],
 }
 
+impl<const F: usize, const K: usize> Decision<F, K> {
+    /// Convert a simulated teacher proposal into a preference over the
+    /// incumbent only. Unknown alternatives get zero, not a loss. A rejected
+    /// or tied proposal contributes no training example.
+    pub fn verified_preference(
+        features: [i16; F],
+        incumbent: (usize, i64),
+        proposal: (usize, i64),
+    ) -> Option<Self> {
+        let (base, before) = incumbent;
+        let (chosen, after) = proposal;
+        assert!(base < K && chosen < K);
+        if chosen == base || after <= before {
+            return None;
+        }
+        let gain = after.saturating_sub(before);
+        let mut utility = [0; K];
+        utility[base] = -gain;
+        utility[chosen] = gain;
+        Some(Self { features, utility })
+    }
+}
+
 /// A linear scoring head per option. Stable ties favor the first option.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector<const F: usize, const K: usize>(pub [[i16; F]; K]);
@@ -291,4 +314,19 @@ fn selector_learns_a_context_switch_without_worker_dependence() {
     assert_eq!(model, fit(3));
     assert_eq!(model.select(&[1, -1]), 0);
     assert_eq!(model.select(&[1, 1]), 1);
+}
+
+#[test]
+fn teacher_only_rewards_verified_improvement() {
+    type Row = Decision<1, 3>;
+    for score in [-2, 0] {
+        assert!(Row::verified_preference([1], (1, 0), (0, score)).is_none());
+    }
+    assert!(Row::verified_preference([1], (1, 0), (1, 3)).is_none());
+    assert_eq!(
+        Row::verified_preference([1], (1, 0), (0, 3))
+            .unwrap()
+            .utility,
+        [3, -3, 0]
+    );
 }

@@ -86,6 +86,14 @@ train that router on different seeds from those used to fit the first model.
 Use a third group to compare both against fixed choices. Account for work in
 utility when alternatives include search rather than just one execution.
 
+For a state-dependent sequence, run the selector again at each hierarchy
+boundary on the resulting state. Evaluate the whole continuation, not the
+sum of independent intervention scores. For optional teaching, simulate the
+teacher and incumbent from the same state with identical continuation rules.
+`Decision::verified_preference` returns an additional pairwise row only for
+a strict improvement, leaving untested options neutral. Keep the proposal,
+scores and replay for auditing. Never teach from evaluation seeds.
+
 ## Policy training
 
 Use `play_probe_policies::evolution::Evolution::train` with an optional starting
