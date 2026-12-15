@@ -212,3 +212,54 @@ fn coverage_counts_episodes_not_observations() {
         assert_eq!(report.episodes[3].trace.actions.len(), 5);
     }
 }
+
+#[test]
+fn discovery_indexes_first_hit_and_rejects_divergent_replays() {
+    use play_probe_core::{
+        CampaignConfig, Policy,
+        discovery::{Archive, contrast, verified_prefix},
+        run_campaign,
+    };
+    struct Advance;
+    impl Policy<ThresholdEnv> for Advance {
+        fn select_action(&mut self, _: &ThresholdEnv, _: &[StepAction], _: &mut SeedRng) -> usize {
+            1
+        }
+    }
+    let config = CampaignConfig {
+        seed_start: 1,
+        seed_count: 2,
+        max_steps_per_episode: 5,
+    };
+    let run = |threshold| {
+        run_campaign(&config, &mut Advance, |e: &ThresholdEnv, a| {
+            a.sometimes("goal", e.sum >= threshold)
+        })
+        .episodes
+    };
+    let slow = run(3);
+    let fast = run(1);
+    let mut archive = Archive::default();
+    for e in slow.iter().chain(&fast) {
+        archive.record(3, e);
+    }
+    let marker = &archive.markers["goal"];
+    assert_eq!(
+        (marker.visits, marker.shortest.step, marker.shortest.seed),
+        (4, 1, 1)
+    );
+    assert_eq!(contrast(&fast, &run(6))["goal"].enabled_only, 2);
+    assert_eq!(contrast(&slow, &fast)["goal"].both, 2);
+    assert_eq!(
+        verified_prefix(&slow[0], 3, ThresholdEnv::from_seed)
+            .unwrap()
+            .sum,
+        3
+    );
+    let mut corrupt = slow[0].clone();
+    corrupt.final_hash ^= 1;
+    assert!(verified_prefix(&corrupt, 1, ThresholdEnv::from_seed).is_err());
+    for seed in 0..64 {
+        assert_eq!((archive.allocate(7, seed, 1) ^ 3).count_ones(), 1);
+    }
+}

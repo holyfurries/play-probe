@@ -1,3 +1,4 @@
+pub mod discovery;
 mod paired;
 pub mod swarm;
 pub use paired::PairedScores;
@@ -74,6 +75,10 @@ pub struct Episode<A> {
     pub reason: Option<String>,
     pub metrics: BTreeMap<String, f64>,
     pub reached: Vec<String>,
+    #[serde(default)]
+    pub first_hits: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub failures: Vec<String>,
     pub final_hash: u64,
 }
 impl<A> Episode<A> {
@@ -109,6 +114,13 @@ impl<A> Episode<A> {
             reason: env.end_reason(),
             metrics: env.metrics(),
             reached,
+            first_hits: assertions.first_hits.clone(),
+            failures: assertions
+                .properties
+                .iter()
+                .filter(|(_, p)| p.kind == PropertyKind::Always && !p.is_satisfied())
+                .map(|(key, _)| key.clone())
+                .collect(),
             final_hash: env.state_hash(),
         }
     }
@@ -147,6 +159,10 @@ impl PropertyStats {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assertions {
     properties: BTreeMap<String, PropertyStats>,
+    #[serde(skip)]
+    first_hits: BTreeMap<String, usize>,
+    #[serde(skip)]
+    step: usize,
 }
 
 impl Assertions {
@@ -166,7 +182,14 @@ impl Assertions {
         self.record(name, PropertyKind::Always, condition);
     }
 
+    /// Set before checking each state. The initial state is decision zero.
+    pub fn at_step(&mut self, step: usize) {
+        self.step = step;
+    }
     pub fn sometimes(&mut self, name: &str, condition: bool) {
+        if condition && !self.first_hits.contains_key(name) {
+            self.first_hits.insert(name.to_owned(), self.step);
+        }
         self.record(name, PropertyKind::Sometimes, condition);
     }
 
@@ -479,7 +502,7 @@ fn run_with<E: Environment>(
             env.step(&chosen);
             trace_actions.push(chosen);
             steps += 1;
-
+            assertions.at_step(steps);
             check(&env, &mut assertions);
         }
         let episode = Episode::finish(

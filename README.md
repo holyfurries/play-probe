@@ -34,6 +34,24 @@ Jev cache keys include the environment type, instructions, state hash and
 ordered action labels. Give distinct actions distinct labels and share a cache
 only within one model. Replay recorded actions rather than rerunning inference.
 
+## Discovery
+
+Record fixed-mask episodes with `discovery::Archive::record` in seed order.
+Save the full traces separately alongside the archive, keyed by seed and mask.
+Use one archive per policy and scenario. Each marker counts episodes rather
+than ticks and keeps the earliest observed decision, breaking ties by seed
+and mask. The index points to the complete outcome, failure names and trace.
+Call `allocate(families, seed, slot)` with a consecutive slot number to reserve
+one in four slots for fresh masks. Other slots mutate a witness for a marker
+sampled inversely to its frequency. Freeze the archive during parallel batches.
+
+Use `contrast` on matched episodes differing in one family to count markers
+seen only with that family enabled or disabled. These counts are descriptive.
+Before spending an inference request, use `verified_prefix` with the archived
+schedule and a deterministic constructor. It checks the original actions and
+final hash before rebuilding the decision state. Record the alternative actions
+and simulate the continuation, rather than treating a recommendation as proof.
+
 ## Policy training
 
 Use `play_probe_policies::evolution::Evolution::train` with an optional starting

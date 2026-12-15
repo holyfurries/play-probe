@@ -466,6 +466,7 @@ pub mod concurrent {
                     env.step(&chosen);
                     trace_actions.push(chosen);
                     steps += 1;
+                    assertions.at_step(steps);
                     check(&env, &mut assertions);
                 }
 
