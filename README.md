@@ -30,6 +30,13 @@ retests the previous champion on the new objective. The checkpoint callback
 receives the task and its generation history. Keep each stage's weights if
 later tasks might trade earlier abilities for new ones.
 
+For a mastery gate, use `Evolution::adaptive` for each task. The evaluator
+receives `Split::Training(generation)` or `Split::Validation` and returns
+fitness and a behavior key. Rotate the training samples each generation and
+use a fixed, disjoint validation set. Training nominates one candidate per
+behavior. Validation selects the archive and determines when to stop. Advance
+only when `mastered` is true. Keep a third test set out of this loop.
+
 ## Checks
 
 ```sh

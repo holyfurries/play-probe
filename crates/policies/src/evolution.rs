@@ -76,25 +76,7 @@ impl Evolution {
         let mut ranked = Vec::new();
         let mut history = Vec::new();
         for generation in 0..self.generations {
-            std::thread::scope(|scope| {
-                let jobs: Vec<_> = batch
-                    .chunks(batch.len().div_ceil(self.workers))
-                    .map(|chunk| {
-                        scope.spawn(|| {
-                            chunk
-                                .iter()
-                                .map(|weights| Champion {
-                                    weights: *weights,
-                                    fitness: evaluate(weights),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                for job in jobs {
-                    ranked.extend(job.join().expect("fitness worker panicked"));
-                }
-            });
+            ranked.extend(self.assess(&batch, &evaluate));
             ranked.sort_by(|a, b| b.fitness.cmp(&a.fitness));
             history.push(ranked[0].clone());
             if generation + 1 == self.generations {
@@ -105,13 +87,134 @@ impl Evolution {
             batch.push(random(&mut rng));
             while batch.len() + ranked.len() < self.population {
                 let mut child = ranked[rng.next_usize(ranked.len())].weights;
-                for _ in 0..=rng.next_usize(N) {
-                    let index = rng.next_usize(N);
-                    child[index] = child[index].saturating_add(rng.next_usize(17) as i16 - 8);
-                }
+                mutate(&mut child, &mut rng);
                 batch.push(child);
             }
         }
         history
     }
+
+    fn assess<const N: usize, S: Send>(
+        &self,
+        batch: &[[i16; N]],
+        evaluate: &(impl Fn(&[i16; N]) -> S + Sync),
+    ) -> Vec<Champion<N, S>> {
+        let mut ranked = Vec::with_capacity(batch.len());
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch
+                .chunks(batch.len().div_ceil(self.workers))
+                .map(|chunk| {
+                    scope.spawn(|| {
+                        chunk
+                            .iter()
+                            .map(|weights| Champion {
+                                weights: *weights,
+                                fitness: evaluate(weights),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for job in jobs {
+                ranked.extend(job.join().expect("fitness worker panicked"));
+            }
+        });
+        ranked
+    }
+    /// Re-score parents on each rotating training batch. Validate the best
+    /// candidate in each behavior group and retain winners by validation alone.
+    /// The caller supplies disjoint samples and a finite behavior descriptor.
+    pub fn adaptive<const N: usize, S: Ord + Send, K: Ord + Send>(
+        &self,
+        initial: &[[i16; N]],
+        evaluate: impl Fn(Split, &[i16; N]) -> (S, K) + Sync,
+        passed: impl Fn(&S) -> bool,
+    ) -> Stage<N, S, K> {
+        assert!(
+            N > 0
+                && self.population >= 4
+                && self.workers > 0
+                && self.generations > 0
+                && initial.len() <= self.population
+        );
+        let mut rng = SeedRng::new(self.seed);
+        let mut batch = initial.to_vec();
+        let mut archive = std::collections::BTreeMap::<K, Champion<N, S>>::new();
+        for generation in 0..self.generations {
+            let parents = batch.len();
+            while batch.len() < self.population {
+                let child = if parents == 0 || batch.len() == parents {
+                    std::array::from_fn(|_| rng.next_usize(33) as i16 - 16)
+                } else {
+                    let mut child = batch[rng.next_usize(parents)];
+                    mutate(&mut child, &mut rng);
+                    child
+                };
+                batch.push(child);
+            }
+            let mut candidates = self.assess(&batch, &|w| evaluate(Split::Training(generation), w));
+            candidates.sort_by(|a, b| b.fitness.0.cmp(&a.fitness.0));
+            let mut groups = std::collections::BTreeSet::new();
+            let mut finalists: Vec<_> = candidates
+                .into_iter()
+                .filter_map(|c| groups.insert(c.fitness.1).then_some(c.weights))
+                .collect();
+            // A bad first training batch must not silently discard a prior champion.
+            if generation == 0 {
+                for parent in initial {
+                    if !finalists.contains(parent) {
+                        finalists.push(*parent);
+                    }
+                }
+            }
+            for Champion {
+                weights,
+                fitness: (fitness, key),
+            } in self.assess(&finalists, &|w| evaluate(Split::Validation, w))
+            {
+                if archive.get(&key).is_none_or(|old| fitness > old.fitness) {
+                    archive.insert(key, Champion { weights, fitness });
+                }
+            }
+            let mut leaders: Vec<_> = archive.values().collect();
+            leaders.sort_by(|a, b| b.fitness.cmp(&a.fitness));
+            let best = leaders[0].weights;
+            let mastered = passed(&leaders[0].fitness);
+            if mastered || generation + 1 == self.generations {
+                return Stage {
+                    best,
+                    archive,
+                    generations: generation + 1,
+                    mastered,
+                };
+            }
+            batch = leaders
+                .into_iter()
+                .take(self.population / 2)
+                .map(|c| c.weights)
+                .collect();
+        }
+        unreachable!()
+    }
+}
+
+fn mutate<const N: usize>(child: &mut [i16; N], rng: &mut SeedRng) {
+    for _ in 0..=rng.next_usize(N) {
+        let index = rng.next_usize(N);
+        child[index] = child[index].saturating_add(rng.next_usize(17) as i16 - 8);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    Training(usize),
+    Validation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stage<const N: usize, S, K> {
+    pub best: [i16; N],
+    pub archive: std::collections::BTreeMap<K, Champion<N, S>>,
+    pub generations: usize,
+    pub mastered: bool,
 }

@@ -226,3 +226,39 @@ fn curriculum_rechecks_the_previous_winner_before_selection() {
     );
     assert_eq!(stages, [100, 101, 102]);
 }
+
+#[test]
+fn adaptive_search_promotes_only_validated_niches_and_respects_the_budget() {
+    use play_probe_policies::evolution::{Evolution, Split};
+    let run = |workers, goal| {
+        Evolution {
+            seed: 9,
+            population: 8,
+            generations: 4,
+            workers,
+        }
+        .adaptive(
+            &[[-100], [100]],
+            |split, w| {
+                let score = match split {
+                    Split::Training(round) => w[0].abs() + round as i16,
+                    Split::Validation => -w[0],
+                };
+                (score, w[0] < 0)
+            },
+            |score| *score >= goal,
+        )
+    };
+    let easy = run(1, 100);
+    assert_eq!(easy.generations, 1);
+    assert!(easy.mastered);
+    assert!(easy.best[0] <= -100);
+    assert_eq!(easy.archive.len(), 2);
+    let hard = run(1, 999);
+    assert_eq!(hard.generations, 4);
+    assert!(!hard.mastered);
+    assert_eq!(hard, run(3, 999));
+    for candidate in hard.archive.values() {
+        assert_eq!(candidate.fitness, -candidate.weights[0]);
+    }
+}
