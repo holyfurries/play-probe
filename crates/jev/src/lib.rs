@@ -96,7 +96,30 @@ where
     Ok(results)
 }
 
-/// Shared cache of `state_hash -> action priors` to avoid redundant API calls.
+impl<E: JevDescribe + play_probe_core::swarm::Families> JevDescribe
+    for play_probe_core::swarm::Swarm<E>
+{
+    fn describe_state(&self) -> State {
+        self.inner().describe_state()
+    }
+    fn describe_action(&self, a: &Self::Action) -> String {
+        self.inner().describe_action(a)
+    }
+}
+
+fn cache_key<E: JevDescribe>(env: &E, actions: &[E::Action], instructions: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    std::any::type_name::<E>().hash(&mut key);
+    instructions.hash(&mut key);
+    env.state_hash().hash(&mut key);
+    for action in actions {
+        env.describe_action(action).hash(&mut key);
+    }
+    key.finish()
+}
+
+/// Share only within one model. Keys include state, instructions and ordered action labels.
 pub type PriorCache = Arc<Mutex<HashMap<u64, Vec<f64>>>>;
 
 /// Shared request budget counter so paid API usage can be hard-capped.
@@ -301,7 +324,7 @@ impl<E: JevDescribe> Policy<E> for JevPolicy {
 impl<E: JevDescribe> ActionPrior<E> for JevPolicy {
     fn action_priors(&mut self, env: &E, actions: &[E::Action]) -> Vec<f64> {
         debug_assert!(!actions.is_empty(), "actions must not be empty");
-        let hash = env.state_hash();
+        let hash = cache_key(env, actions, &self.instructions);
         if let Ok(guard) = self.cache.lock()
             && let Some(cached) = guard.get(&hash)
             && cached.len() == actions.len()
@@ -344,7 +367,7 @@ pub mod concurrent {
     };
 
     /// Runs a multi-seed campaign concurrently with bounded in-flight Jev API requests,
-    /// a shared `RequestBudget` cap, and a shared `state_hash` prior cache.
+    /// a shared `RequestBudget` cap, and a shared menu-aware prior cache.
     pub async fn run_async_campaign<E, F>(
         config: CampaignConfig,
         client: Arc<AsyncTypeSafeClient>,
@@ -391,7 +414,7 @@ pub mod concurrent {
                     let index = if actions_buf.len() == 1 {
                         0
                     } else {
-                        let hash = env.state_hash();
+                        let hash = super::cache_key(&env, &actions_buf, &instructions);
                         let cached = cache
                             .lock()
                             .ok()
@@ -499,5 +522,52 @@ pub mod concurrent {
             },
             episode_scores,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Menu;
+    impl Environment for Menu {
+        type Action = u8;
+        fn from_seed(_: u64) -> Self {
+            Self
+        }
+        fn legal_actions(&self, out: &mut Vec<u8>) {
+            out.extend([0, 1, 2]);
+        }
+        fn step(&mut self, _: &u8) {}
+        fn is_terminal(&self) -> bool {
+            false
+        }
+        fn score(&self) -> f64 {
+            0.
+        }
+        fn state_hash(&self) -> u64 {
+            7
+        }
+    }
+    impl JevDescribe for Menu {
+        fn describe_state(&self) -> State {
+            unreachable!()
+        }
+        fn describe_action(&self, a: &u8) -> String {
+            a.to_string()
+        }
+    }
+    #[test]
+    fn equal_size_menus_and_playstyles_do_not_alias() {
+        let key = cache_key(&Menu, &[0, 1], "a");
+        let mut policy = JevPolicy::local("http://localhost:1", "mock", "a")
+            .unwrap()
+            .with_max_requests(0);
+        policy.cache().lock().unwrap().insert(key, vec![1., 0.]);
+        assert_eq!(policy.action_priors(&Menu, &[0, 1]), [1., 0.]);
+        for actions in [[1, 0], [0, 2]] {
+            assert_eq!(policy.action_priors(&Menu, &actions), [0.5, 0.5]);
+        }
+        assert_ne!(key, cache_key(&Menu, &[0, 1], "b"));
+        assert_eq!(policy.requests_used(), 0);
     }
 }

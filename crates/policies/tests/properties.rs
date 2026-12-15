@@ -262,3 +262,45 @@ fn adaptive_search_promotes_only_validated_niches_and_respects_the_budget() {
         assert_eq!(candidate.fitness, -candidate.weights[0]);
     }
 }
+
+impl play_probe_core::swarm::Families for BranchEnv {
+    fn families(&self, a: &DeltaAction) -> u64 {
+        (a.0 + 1) as u64
+    }
+}
+
+#[test]
+fn swarm_search_respects_masks_and_repeats_across_workers() {
+    use play_probe_core::swarm::{Mix, Schedule, Swarm};
+    let config = CampaignConfig {
+        seed_start: 1,
+        seed_count: 16,
+        max_steps_per_episode: 8,
+    };
+    for mix in [Mix::Half, Mix::Meta, Mix::Fixed(0), Mix::All] {
+        let schedule = Schedule {
+            mix,
+            period: std::num::NonZeroU64::new(2),
+        };
+        let run = |workers| {
+            play_probe_core::run_campaign_parallel_with(
+                &config,
+                workers,
+                |seed| Swarm::new(BranchEnv::from_seed(seed), seed, schedule),
+                || GuidedMctsPolicy::new(play_probe_core::swarm::MenuPolicy(UniformPrior)),
+                |_, _| {},
+            )
+        };
+        let a = run(1);
+        let b = run(3);
+        for (x, y) in a.episodes.iter().zip(b.episodes) {
+            assert_eq!(x.trace.actions, y.trace.actions);
+            assert_eq!(x.trace.steps, 5);
+            for (i, action) in x.trace.actions.iter().enumerate() {
+                let mask = schedule.mask(x.trace.seed, i as u64);
+                assert_eq!(mask, schedule.mask(x.trace.seed, (i / 2 * 2) as u64));
+                assert_eq!((action.0 + 1) as u64 & !mask, 0);
+            }
+        }
+    }
+}

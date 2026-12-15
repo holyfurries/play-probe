@@ -395,3 +395,17 @@ impl<E: Environment + Clone, P: ActionPrior<E>> Policy<E> for GuidedMctsPolicy<P
         }
     }
 }
+
+impl<E, P> ActionPrior<play_probe_core::swarm::Swarm<E>> for play_probe_core::swarm::MenuPolicy<P>
+where
+    E: play_probe_core::swarm::Families,
+    P: ActionPrior<E>,
+{
+    fn action_priors(
+        &mut self,
+        env: &play_probe_core::swarm::Swarm<E>,
+        actions: &[E::Action],
+    ) -> Vec<f64> {
+        self.0.action_priors(env.inner(), actions)
+    }
+}

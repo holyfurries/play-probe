@@ -1,4 +1,5 @@
 mod paired;
+pub mod swarm;
 pub use paired::PairedScores;
 use std::collections::BTreeMap;
 use std::fmt::Debug;

@@ -8,7 +8,31 @@ Inspired by Antithesis-style simulation testing (`always` / `sometimes` assertio
 
 - `crates/core` (`play-probe-core`): `Environment` trait, seeded PRNG, `always` / `sometimes` assertion tracking, trace recording, and campaign runner.
 - `crates/policies` (`play-probe-policies`): `RandomPolicy`, normalized UCT `MctsPolicy`, and `ActionPrior` / PUCT `GuidedMctsPolicy`.
-- `crates/jev` (`play-probe-jev`): opt-in TypeSafe System One (Jev) policy, PUCT prior with `state_hash` caching, and optional `async` concurrent campaign runner.
+- `crates/jev` (`play-probe-jev`): opt-in TypeSafe System One (Jev) policy, PUCT prior with menu-aware caching, and optional `async` concurrent campaign runner.
+
+## Swarm campaigns
+
+Implement `play_probe_core::swarm::Families` for the adapter. Return a u64
+bitset of required families for each action. Zero keeps an action mandatory,
+so tag a legal fallback (such as wait) with zero in every nonterminal menu.
+With no fallback a completely filtered menu produces `NoActions`. The wrapper
+never re-enables a forbidden action. Use stable family bits across states.
+
+In `run_campaign_parallel_with` start each episode with
+`Swarm::new(start(seed), seed, schedule)`. Serialize the schedule with the
+trace and keep the family mapping. `Mix::Half` samples each family at 50%,
+`Meta` samples a common inclusion probability before sampling the families,
+`Fixed(bits)` reproduces a specific subset and `All` is the control. An optional
+nonzero period resamples every N policy decisions. Sampling is independent
+of policy RNG. The state hash remains the underlying simulation hash.
+
+Use random, MCTS, guided MCTS or Jev directly on the wrapper. Search requires
+a cloneable environment. Use `MenuPolicy(policy)` for a learned or heuristic
+policy that scores only the supplied menu, or `MenuPolicy(prior)` inside guided
+search. Do not wrap the search itself, which would bypass rollout restrictions.
+Jev cache keys include the environment type, instructions, state hash and
+ordered action labels. Give distinct actions distinct labels and share a cache
+only within one model. Replay recorded actions rather than rerunning inference.
 
 ## Policy training
 
