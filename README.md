@@ -61,6 +61,19 @@ subsequence deletions. The callback must reject illegal actions and different
 failure signatures. The result is the shortest reproduction found within
 the budget, not a proof of minimality.
 
+## Hierarchical decisions
+
+Use `play_probe_policies::Hierarchy::new(interval, plan, act)` to select a
+strategy on the first decision and hold it for a nonzero number of decisions.
+The planner receives the environment, legal menu and RNG. The executor gets
+the strategy and those same inputs refreshed at each step. The runner clears
+the held strategy at episode boundaries. Keep any other planner state local
+to the episode. Use a separate planner RNG if planning must not perturb a
+stochastic executor. For optional live planning, `JevPolicy::strategy` accepts
+a state and strategy labels and shares the policy request budget. Handle
+exhaustion and service errors explicitly. Log strategy changes and actions
+so replay does not require the model.
+
 ## Policy training
 
 Use `play_probe_policies::evolution::Evolution::train` with an optional starting

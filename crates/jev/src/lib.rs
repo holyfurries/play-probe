@@ -272,14 +272,48 @@ impl JevPolicy {
         actions: &[E::Action],
     ) -> Result<ChoiceAnswer, TypeSafeError> {
         let state = env.describe_state();
-        let ids: Vec<String> = (0..actions.len()).map(|i| format!("a{i}")).collect();
         let labels: Vec<String> = actions.iter().map(|a| env.describe_action(a)).collect();
+        self.choose_labels(&state, &labels)
+    }
+
+    /// Ask once per strategic interval, not once per simulator step. None
+    /// indicates no budget or an empty menu. Service errors are not decisions.
+    pub fn strategy(
+        &self,
+        state: &State,
+        labels: &[String],
+    ) -> Result<Option<usize>, TypeSafeError> {
+        if labels.is_empty() {
+            return Ok(None);
+        }
+        if labels.len() == 1 {
+            return Ok(Some(0));
+        }
+        if !self.budget.try_acquire() {
+            return Ok(None);
+        }
+        let start = std::time::Instant::now();
+        let result = self.choose_labels(state, labels);
+        self.budget.record(start, result.is_ok());
+        result.map(|answer| {
+            Some(best_index_from_priors(&priors_from_answer(
+                &answer,
+                labels.len(),
+            )))
+        })
+    }
+    fn choose_labels(
+        &self,
+        state: &State,
+        labels: &[String],
+    ) -> Result<ChoiceAnswer, TypeSafeError> {
+        let ids: Vec<_> = (0..labels.len()).map(|i| format!("a{i}")).collect();
         let criteria: Vec<(&str, &str)> = ids
             .iter()
             .zip(labels.iter())
             .map(|(id, label)| (id.as_str(), label.as_str()))
             .collect();
-        self.client.choose(&state, &self.instructions, &criteria)
+        self.client.choose(state, &self.instructions, &criteria)
     }
 }
 
@@ -569,6 +603,15 @@ mod tests {
             assert_eq!(policy.action_priors(&Menu, &actions), [0.5, 0.5]);
         }
         assert_ne!(key, cache_key(&Menu, &[0, 1], "b"));
+        assert_eq!(
+            policy
+                .strategy(
+                    &State::detailed("test", &[]),
+                    &["hold".into(), "move".into()]
+                )
+                .unwrap(),
+            None
+        );
         assert_eq!(policy.requests_used(), 0);
     }
 }

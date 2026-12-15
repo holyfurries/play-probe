@@ -304,3 +304,39 @@ fn swarm_search_respects_masks_and_repeats_across_workers() {
         }
     }
 }
+
+#[test]
+fn strategies_persist_but_reset_between_episodes() {
+    use play_probe_core::SeedRng;
+    use play_probe_policies::Hierarchy;
+    let mut calls = 0;
+    let mut policy = Hierarchy::new(
+        std::num::NonZeroUsize::new(3).unwrap(),
+        |_: &BranchEnv, _: &[DeltaAction], _: &mut SeedRng| {
+            calls += 1;
+            calls
+        },
+        |s: &usize, _: &BranchEnv, a: &[DeltaAction], _: &mut SeedRng| s % a.len(),
+    );
+    let report = run_campaign::<BranchEnv, _, _>(
+        &CampaignConfig {
+            seed_start: 0,
+            seed_count: 2,
+            max_steps_per_episode: 5,
+        },
+        &mut policy,
+        |_, _| {},
+    );
+    assert_eq!(calls, 4);
+    assert_eq!(
+        report.episodes[0].trace.actions,
+        [
+            DeltaAction(0),
+            DeltaAction(0),
+            DeltaAction(0),
+            DeltaAction(-1),
+            DeltaAction(-1)
+        ]
+    );
+    assert_eq!(report.episodes[1].trace.actions[0], DeltaAction(-1));
+}

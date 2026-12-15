@@ -3,6 +3,48 @@ pub mod search;
 
 use play_probe_core::{Environment, Policy, SeedRng};
 
+/// Choose a strategy at the first decision and every interval thereafter.
+/// Execute against the current legal menu, not the one at planning time.
+pub struct Hierarchy<S, Plan, Act> {
+    interval: std::num::NonZeroUsize,
+    remaining: usize,
+    strategy: Option<S>,
+    plan: Plan,
+    act: Act,
+}
+impl<S, Plan, Act> Hierarchy<S, Plan, Act> {
+    pub fn new(interval: std::num::NonZeroUsize, plan: Plan, act: Act) -> Self {
+        Self {
+            interval,
+            remaining: 0,
+            strategy: None,
+            plan,
+            act,
+        }
+    }
+    pub fn strategy(&self) -> Option<&S> {
+        self.strategy.as_ref()
+    }
+}
+impl<E: Environment, S, Plan, Act> Policy<E> for Hierarchy<S, Plan, Act>
+where
+    Plan: FnMut(&E, &[E::Action], &mut SeedRng) -> S,
+    Act: FnMut(&S, &E, &[E::Action], &mut SeedRng) -> usize,
+{
+    fn on_episode_start(&mut self, _: u64) {
+        self.strategy = None;
+        self.remaining = 0;
+    }
+    fn select_action(&mut self, env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
+        if self.remaining == 0 {
+            self.strategy = Some((self.plan)(env, actions, rng));
+            self.remaining = self.interval.get();
+        }
+        self.remaining -= 1;
+        (self.act)(self.strategy.as_ref().unwrap(), env, actions, rng)
+    }
+}
+
 /// Uniformly selects among legal actions (baseline and fast fuzzer).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RandomPolicy;
