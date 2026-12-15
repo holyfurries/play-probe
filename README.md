@@ -74,6 +74,18 @@ a state and strategy labels and shares the policy request budget. Handle
 exhaustion and service errors explicitly. Log strategy changes and actions
 so replay does not require the model.
 
+## Selecting strategies and investigation methods
+
+Use `evolution::Decision<F, K>` for a matched observation and K measured
+utilities. `Selector::fit` evolves a linear head per option over those rows.
+The first feature must be a positive intercept. Pass F × K as the flat weight
+count. Store the learned matrix with the ordered feature and option names.
+At inference, `select` only takes live features. Keep related decisions on
+the same side of a seed split. If a second selector routes to the first,
+train that router on different seeds from those used to fit the first model.
+Use a third group to compare both against fixed choices. Account for work in
+utility when alternatives include search rather than just one execution.
+
 ## Policy training
 
 Use `play_probe_policies::evolution::Evolution::train` with an optional starting

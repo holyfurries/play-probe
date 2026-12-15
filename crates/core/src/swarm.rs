@@ -66,6 +66,10 @@ impl<E> Swarm<E> {
     pub fn inner(&self) -> &E {
         &self.inner
     }
+    /// Change adapter preferences between decisions. Advance only via Swarm::step.
+    pub fn inner_mut(&mut self) -> &mut E {
+        &mut self.inner
+    }
     pub fn mask(&self) -> u64 {
         self.mask
     }

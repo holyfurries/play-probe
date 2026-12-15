@@ -218,3 +218,77 @@ pub struct Stage<const N: usize, S, K> {
     pub generations: usize,
     pub mastered: bool,
 }
+
+/// Observed utilities of all alternatives from one matched decision. Features
+/// must be available before acting. The caller owns the train/test split.
+pub struct Decision<const F: usize, const K: usize> {
+    pub features: [i16; F],
+    pub utility: [i64; K],
+}
+
+/// A linear scoring head per option. Stable ties favor the first option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector<const F: usize, const K: usize>(pub [[i16; F]; K]);
+impl<const F: usize, const K: usize> Selector<F, K> {
+    pub fn select(&self, features: &[i16; F]) -> usize {
+        choose(features, self.0).expect("at least one alternative")
+    }
+    /// Fit on cached counterfactuals, without resimulating or calling a model.
+    /// Seed the population with the best constant option, using feature zero
+    /// as a positive intercept. The result cannot lower training utility.
+    pub fn fit<const N: usize>(search: Evolution, rows: &[Decision<F, K>]) -> Self {
+        assert!(F > 0 && K > 0 && N == F * K && !rows.is_empty());
+        assert!(rows.iter().all(|r| r.features[0] > 0));
+        let unpack = |weights: &[i16; N]| {
+            Self(std::array::from_fn(|i| {
+                std::array::from_fn(|j| weights[i * F + j])
+            }))
+        };
+        let best = (0..K)
+            .max_by_key(|&i| {
+                (
+                    rows.iter().map(|r| i128::from(r.utility[i])).sum::<i128>(),
+                    std::cmp::Reverse(i),
+                )
+            })
+            .unwrap();
+        let mut initial = [0; N];
+        initial[best * F] = 1;
+        let history = search.train(Some(initial), |weights| {
+            let model = unpack(weights);
+            rows.iter()
+                .map(|r| i128::from(r.utility[model.select(&r.features)]))
+                .sum::<i128>()
+        });
+        unpack(&history.last().unwrap().weights)
+    }
+}
+
+#[test]
+fn selector_learns_a_context_switch_without_worker_dependence() {
+    let rows = [
+        Decision {
+            features: [1, -1],
+            utility: [2, 0],
+        },
+        Decision {
+            features: [1, 1],
+            utility: [0, 2],
+        },
+    ];
+    let fit = |workers| {
+        Selector::fit::<4>(
+            Evolution {
+                population: 16,
+                generations: 8,
+                seed: 12,
+                workers,
+            },
+            &rows,
+        )
+    };
+    let model = fit(1);
+    assert_eq!(model, fit(3));
+    assert_eq!(model.select(&[1, -1]), 0);
+    assert_eq!(model.select(&[1, 1]), 1);
+}
