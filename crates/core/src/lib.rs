@@ -1,3 +1,5 @@
+mod paired;
+pub use paired::PairedScores;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 

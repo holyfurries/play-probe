@@ -37,6 +37,12 @@ use a fixed, disjoint validation set. Training nominates one candidate per
 behavior. Validation selects the archive and determines when to stop. Advance
 only when `mastered` is true. Keep a third test set out of this loop.
 
+For a frozen challenger, feed each matched pair of higher-is-better integer
+scores to `play_probe_core::PairedScores::record`. Use independent seeds,
+not the ones used for tuning. `improves_at_five_percent` requires positive
+net gain and a one-sided exact sign test on up to 120 non-tied pairs. Larger
+samples return `None`. Keep a separate audit set for reporting.
+
 ## Checks
 
 ```sh
