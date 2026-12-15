@@ -200,3 +200,29 @@ fn evolution_repeats_across_worker_counts_and_keeps_the_best() {
     assert_eq!(choose(&[0], [[1], [2]]), Some(0));
     assert_eq!(choose(&[1], []), None);
 }
+
+#[test]
+fn curriculum_rechecks_the_previous_winner_before_selection() {
+    use play_probe_policies::evolution::Evolution;
+    let search = Evolution {
+        seed: 7,
+        population: 8,
+        generations: 3,
+        workers: 2,
+    };
+    let mut previous = [90i16];
+    let mut stages = Vec::new();
+    search.curriculum(
+        [100i16, 101, 102],
+        Some(previous),
+        |target, w| -(target.abs_diff(w[0]) as i32),
+        |target, history| {
+            assert!(history[0].fitness >= -(target.abs_diff(previous[0]) as i32));
+            let last = history.last().unwrap();
+            assert_eq!(last.fitness, -(target.abs_diff(last.weights[0]) as i32));
+            previous = last.weights;
+            stages.push(*target);
+        },
+    );
+    assert_eq!(stages, [100, 101, 102]);
+}
