@@ -91,7 +91,21 @@ struct UctNode<A> {
 
 impl<E: Environment + Clone> Policy<E> for MctsPolicy {
     fn select_action(&mut self, env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
-        debug_assert!(!actions.is_empty(), "actions must not be empty");
+        self.select_from(|| env.clone(), actions, rng, Environment::score)
+    }
+}
+
+impl MctsPolicy {
+    /// Rebuild the same decision state for each rollout, including for non-Clone
+    /// simulators. The root menu may deliberately omit the original choice.
+    pub fn select_from<E: Environment>(
+        &self,
+        mut rebuild: impl FnMut() -> E,
+        actions: &[E::Action],
+        rng: &mut SeedRng,
+        evaluate: impl Fn(&E) -> f64,
+    ) -> usize {
+        assert!(!actions.is_empty(), "actions must not be empty");
         if actions.len() == 1 {
             return 0;
         }
@@ -114,7 +128,7 @@ impl<E: Environment + Clone> Policy<E> for MctsPolicy {
 
         for _ in 0..iterations {
             let mut node_idx = 0;
-            let mut sim = env.clone();
+            let mut sim = rebuild();
 
             // 1. Selection
             while nodes[node_idx].untried.is_empty() && !nodes[node_idx].children.is_empty() {
@@ -181,7 +195,7 @@ impl<E: Environment + Clone> Policy<E> for MctsPolicy {
                 sim.step(&action_buf[pick]);
                 depth += 1;
             }
-            let reward = sim.score();
+            let reward = evaluate(&sim);
             score_min = score_min.min(reward);
             score_max = score_max.max(reward);
 

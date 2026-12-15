@@ -52,6 +52,15 @@ schedule and a deterministic constructor. It checks the original actions and
 final hash before rebuilding the decision state. Record the alternative actions
 and simulate the continuation, rather than treating a recommendation as proof.
 
+To search a simulator that cannot be cloned, pass a deterministic prefix
+constructor to `MctsPolicy::select_from`. Supply only alternative root actions
+and a rollout score, then evaluate the selected action to the episode limit
+using the original policy. Count simulator rebuilds as part of the cost.
+For failures with a specific signature, `minimize_failure` tries bounded
+subsequence deletions. The callback must reject illegal actions and different
+failure signatures. The result is the shortest reproduction found within
+the budget, not a proof of minimality.
+
 ## Policy training
 
 Use `play_probe_policies::evolution::Evolution::train` with an optional starting

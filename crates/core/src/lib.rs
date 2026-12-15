@@ -699,11 +699,31 @@ where
     E: Environment,
     F: FnMut(&E, &mut Assertions),
 {
-    let (mut best, mut failed) = replay_trace::<E, F>(trace.seed, &trace.actions, check);
-    if !failed || best.actions.is_empty() {
-        return best;
+    let (baseline, failed) = replay_trace::<E, F>(trace.seed, &trace.actions, check);
+    if !failed {
+        return baseline;
     }
+    reduce_failure(baseline, max_attempts, |actions| {
+        let (trace, failed) = replay_trace::<E, F>(trace.seed, actions, check);
+        failed.then_some(trace)
+    })
+}
 
+/// Bounded deletion search. Return the executed trace only for legal replays
+/// reproducing the requested failure. None means the original did not reproduce.
+pub fn minimize_failure<A: Clone>(
+    trace: &Trace<A>,
+    max_attempts: usize,
+    mut reproduce: impl FnMut(&[A]) -> Option<Trace<A>>,
+) -> Option<Trace<A>> {
+    let baseline = reproduce(&trace.actions)?;
+    Some(reduce_failure(baseline, max_attempts, reproduce))
+}
+fn reduce_failure<A: Clone>(
+    mut best: Trace<A>,
+    max_attempts: usize,
+    mut reproduce: impl FnMut(&[A]) -> Option<Trace<A>>,
+) -> Trace<A> {
     let mut attempts = 0;
     let mut chunk_size = best.actions.len().div_ceil(2);
     while chunk_size >= 1 && attempts < max_attempts {
@@ -716,10 +736,10 @@ where
             candidate.extend_from_slice(&best.actions[end..]);
 
             attempts += 1;
-            let (replayed, still_fails) = replay_trace::<E, F>(trace.seed, &candidate, check);
-            if still_fails && replayed.actions.len() < best.actions.len() {
+            if let Some(replayed) = reproduce(&candidate)
+                && replayed.actions.len() < best.actions.len()
+            {
                 best = replayed;
-                failed = true;
                 improved = true;
                 break;
             }
@@ -734,8 +754,6 @@ where
         }
     }
 
-    debug_assert!(failed, "shrunk trace must preserve failure");
-    debug_assert!(best.actions.len() <= trace.actions.len());
     best
 }
 
