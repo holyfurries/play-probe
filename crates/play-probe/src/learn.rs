@@ -802,6 +802,200 @@ impl VecEnv {
             w.close();
         }
     }
+
+    /// Zero-copy reset directly into caller-provided flat buffers (for C-ABI / `cdylib` bridges).
+    pub fn reset_into(
+        &self,
+        seeds: &[u64],
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+        rew_out: &mut [f32],
+        score_out: &mut [f32],
+        term_out: &mut [u8],
+    ) -> Result<(), LearnError> {
+        let n = self.workers.len();
+        if seeds.len() != n {
+            return Err(LearnError::ShapeMismatch {
+                field: "seeds",
+                expected: n,
+                actual: seeds.len(),
+            });
+        }
+        for (w, &seed) in self.workers.iter().zip(seeds) {
+            w.requests
+                .send(WorkerRequest::Reset { seed })
+                .map_err(|_| LearnError::WorkerClosed)?;
+        }
+        self.collect_into(obs_out, mask_out, rew_out, score_out, term_out)
+    }
+
+    /// Zero-copy parallel step directly into caller-provided flat buffers.
+    pub fn step_into(
+        &self,
+        action_ids: &[u32],
+        next_seeds: &[u64],
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+        rew_out: &mut [f32],
+        score_out: &mut [f32],
+        term_out: &mut [u8],
+    ) -> Result<(), LearnError> {
+        let n = self.workers.len();
+        if action_ids.len() != n {
+            return Err(LearnError::ShapeMismatch {
+                field: "action_ids",
+                expected: n,
+                actual: action_ids.len(),
+            });
+        }
+        if next_seeds.len() != n {
+            return Err(LearnError::ShapeMismatch {
+                field: "next_seeds",
+                expected: n,
+                actual: next_seeds.len(),
+            });
+        }
+        for ((w, &action_id), &next_seed) in self.workers.iter().zip(action_ids).zip(next_seeds) {
+            w.requests
+                .send(WorkerRequest::Step {
+                    action_id: action_id as usize,
+                    next_seed,
+                })
+                .map_err(|_| LearnError::WorkerClosed)?;
+        }
+        self.collect_into(obs_out, mask_out, rew_out, score_out, term_out)
+    }
+
+    fn collect_into(
+        &self,
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+        rew_out: &mut [f32],
+        score_out: &mut [f32],
+        term_out: &mut [u8],
+    ) -> Result<(), LearnError> {
+        for (i, w) in self.workers.iter().enumerate() {
+            let frame = w.responses.recv().map_err(|_| LearnError::WorkerClosed)??;
+            let obs_start = i * self.obs_dim;
+            obs_out[obs_start..obs_start + self.obs_dim].copy_from_slice(&frame.observations);
+            let mask_start = i * self.action_count;
+            mask_out[mask_start..mask_start + self.action_count].copy_from_slice(&frame.mask);
+            rew_out[i] = frame.reward;
+            score_out[i] = frame.score;
+            term_out[i] = u8::from(frame.terminal);
+        }
+        Ok(())
+    }
+}
+
+/// C-ABI metadata header returned by `export_native_vec_env!`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeAbiHeader {
+    pub abi_version: u32,
+    pub num_envs: u32,
+    pub obs_dim: u32,
+    pub action_count: u32,
+}
+
+/// Exports the 4 C-ABI functions (`play_probe_vec_create`, `play_probe_vec_reset`,
+/// `play_probe_vec_step`, `play_probe_vec_close`) for a [`LearnEnv`] so a
+/// `cdylib` can be loaded in-process with zero-copy NumPy buffers.
+#[macro_export]
+macro_rules! export_native_vec_env {
+    ($env_ty:ty) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn play_probe_vec_create(
+            num_envs: u32,
+            max_steps: u32,
+            header_out: *mut $crate::learn::NativeAbiHeader,
+        ) -> *mut $crate::learn::VecEnv {
+            if num_envs == 0 || header_out.is_null() {
+                return std::ptr::null_mut();
+            }
+            let vec_env =
+                $crate::learn::VecEnv::spawn::<$env_ty>(num_envs as usize, max_steps as usize);
+            unsafe {
+                *header_out = $crate::learn::NativeAbiHeader {
+                    abi_version: $crate::learn::LEARN_ABI_VERSION,
+                    num_envs,
+                    obs_dim: <$env_ty as $crate::learn::LearnEnv>::obs_dim() as u32,
+                    action_count: <$env_ty as $crate::learn::LearnEnv>::action_count() as u32,
+                };
+            }
+            Box::into_raw(Box::new(vec_env))
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn play_probe_vec_reset(
+            handle: *mut $crate::learn::VecEnv,
+            seeds: *const u64,
+            obs_out: *mut f32,
+            mask_out: *mut u8,
+            rew_out: *mut f32,
+            score_out: *mut f32,
+            term_out: *mut u8,
+        ) -> i32 {
+            if handle.is_null() {
+                return -1;
+            }
+            let vec_env = unsafe { &*handle };
+            let n = vec_env.num_envs();
+            let obs_dim = <$env_ty as $crate::learn::LearnEnv>::obs_dim();
+            let act_cnt = <$env_ty as $crate::learn::LearnEnv>::action_count();
+            let res = unsafe {
+                vec_env.reset_into(
+                    std::slice::from_raw_parts(seeds, n),
+                    std::slice::from_raw_parts_mut(obs_out, n * obs_dim),
+                    std::slice::from_raw_parts_mut(mask_out, n * act_cnt),
+                    std::slice::from_raw_parts_mut(rew_out, n),
+                    std::slice::from_raw_parts_mut(score_out, n),
+                    std::slice::from_raw_parts_mut(term_out, n),
+                )
+            };
+            if res.is_ok() { 0 } else { -1 }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn play_probe_vec_step(
+            handle: *mut $crate::learn::VecEnv,
+            actions: *const u32,
+            next_seeds: *const u64,
+            obs_out: *mut f32,
+            mask_out: *mut u8,
+            rew_out: *mut f32,
+            score_out: *mut f32,
+            term_out: *mut u8,
+        ) -> i32 {
+            if handle.is_null() {
+                return -1;
+            }
+            let vec_env = unsafe { &*handle };
+            let n = vec_env.num_envs();
+            let obs_dim = <$env_ty as $crate::learn::LearnEnv>::obs_dim();
+            let act_cnt = <$env_ty as $crate::learn::LearnEnv>::action_count();
+            let res = unsafe {
+                vec_env.step_into(
+                    std::slice::from_raw_parts(actions, n),
+                    std::slice::from_raw_parts(next_seeds, n),
+                    std::slice::from_raw_parts_mut(obs_out, n * obs_dim),
+                    std::slice::from_raw_parts_mut(mask_out, n * act_cnt),
+                    std::slice::from_raw_parts_mut(rew_out, n),
+                    std::slice::from_raw_parts_mut(score_out, n),
+                    std::slice::from_raw_parts_mut(term_out, n),
+                )
+            };
+            if res.is_ok() { 0 } else { -1 }
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn play_probe_vec_close(handle: *mut $crate::learn::VecEnv) {
+            if !handle.is_null() {
+                let vec_env = unsafe { Box::from_raw(handle) };
+                vec_env.close();
+            }
+        }
+    };
 }
 
 /// Serves a [`VecEnv`] over a zero-JSON little-endian binary protocol:

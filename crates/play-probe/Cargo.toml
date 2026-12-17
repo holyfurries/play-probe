@@ -34,3 +34,8 @@ required-features = ["bevy", "cli"]
 [[example]]
 name = "closed_door_learn"
 required-features = ["bevy"]
+
+[[example]]
+name = "closed_door_cdylib"
+crate-type = ["cdylib"]
+required-features = ["bevy"]

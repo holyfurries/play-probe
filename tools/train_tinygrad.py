@@ -11,6 +11,7 @@ Metal), and export a portable `PolicyCheckpoint` JSON for pure-Rust evaluation.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import struct
 import subprocess
@@ -18,7 +19,9 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from tinygrad import Context, Tensor, TinyJit, nn
+from tinygrad import Context, Tensor, TinyJit, UOp, dtypes, nn
+from tinygrad.dtype import AddrSpace
+from tinygrad.uop.ops import AxisType, KernelInfo
 
 
 class MaskedActorCritic:
@@ -138,30 +141,175 @@ class VecBinaryClient:
         self.proc.wait(timeout=5)
 
 
-def compute_gae(
-    rewards: np.ndarray,
-    values: np.ndarray,
-    terminals: np.ndarray,
-    last_values: np.ndarray,
+class _NativeAbiHeader(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", ctypes.c_uint32),
+        ("num_envs", ctypes.c_uint32),
+        ("obs_dim", ctypes.c_uint32),
+        ("action_count", ctypes.c_uint32),
+    ]
+
+
+class NativeCdylibClient:
+    """In-process zero-copy `ctypes` client for `export_native_vec_env!`."""
+
+    def __init__(self, lib_path: Path, num_envs: int, max_steps: int = 32) -> None:
+        self.lib = ctypes.CDLL(str(lib_path))
+        self.lib.play_probe_vec_create.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_NativeAbiHeader),
+        ]
+        self.lib.play_probe_vec_create.restype = ctypes.c_void_p
+        self.lib.play_probe_vec_reset.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        self.lib.play_probe_vec_reset.restype = ctypes.c_int32
+        self.lib.play_probe_vec_step.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        self.lib.play_probe_vec_step.restype = ctypes.c_int32
+        self.lib.play_probe_vec_close.argtypes = [ctypes.c_void_p]
+        self.lib.play_probe_vec_close.restype = None
+
+        header = _NativeAbiHeader()
+        self.handle = self.lib.play_probe_vec_create(num_envs, max_steps, ctypes.byref(header))
+        if not self.handle:
+            raise RuntimeError(f"play_probe_vec_create failed for {lib_path}")
+        self.abi_version = int(header.abi_version)
+        self.num_envs = int(header.num_envs)
+        self.obs_dim = int(header.obs_dim)
+        self.action_count = int(header.action_count)
+
+        # Persistent zero-copy buffers reused across every step.
+        self._obs = np.zeros((self.num_envs, self.obs_dim), dtype=np.float32)
+        self._masks = np.zeros((self.num_envs, self.action_count), dtype=np.uint8)
+        self._rewards = np.zeros(self.num_envs, dtype=np.float32)
+        self._scores = np.zeros(self.num_envs, dtype=np.float32)
+        self._terminals = np.zeros(self.num_envs, dtype=np.uint8)
+
+    def reset_all(self, seeds: np.ndarray):
+        s = np.ascontiguousarray(seeds, dtype=np.uint64)
+        rc = self.lib.play_probe_vec_reset(
+            self.handle,
+            s.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            self._obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._masks.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._terminals.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError("play_probe_vec_reset failed")
+        return self._obs, self._masks, self._rewards, self._scores, self._terminals
+
+    def step_batch(self, actions: np.ndarray, next_seeds: np.ndarray):
+        a = np.ascontiguousarray(actions, dtype=np.uint32)
+        s = np.ascontiguousarray(next_seeds, dtype=np.uint64)
+        rc = self.lib.play_probe_vec_step(
+            self.handle,
+            a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            s.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            self._obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._masks.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._terminals.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError("play_probe_vec_step failed")
+        return self._obs, self._masks, self._rewards, self._scores, self._terminals
+
+    def close(self) -> None:
+        if self.handle:
+            self.lib.play_probe_vec_close(self.handle)
+            self.handle = None
+
+
+def gae_uop_kernel(
+    adv_out: UOp,
+    rewards: UOp,
+    values: UOp,
+    terminals: UOp,
+    last_values: UOp,
+    t_steps: int,
+    n_envs: int,
     gamma: float,
     gae_lambda: float,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> UOp:
+    """Fused GPU UOp kernel for GAE (1 thread per env, reverse scan in registers).
+
+    Matches PufferLib's `compute_puff_advantage` CUDA kernel.
+    """
+    env_i = UOp.range(n_envs, 0, AxisType.GLOBAL)
+    acc = UOp.placeholder((1,), dtypes.float32, slot=5, addrspace=AddrSpace.REG)
+    acc = acc.after(env_i)[0].set(0.0)
+
+    rev_t = UOp.range(t_steps, 1, AxisType.LOOP)
+    t = (t_steps - 1) - rev_t
+
+    rew = rewards.reshape(t_steps, n_envs)[t, env_i].load()
+    val = values.reshape(t_steps, n_envs)[t, env_i].load()
+    non_term = 1.0 - terminals.reshape(t_steps, n_envs)[t, env_i].load()
+    next_val = (rev_t.eq(0)).where(
+        last_values[env_i].load(),
+        values.reshape(t_steps, n_envs)[t + 1, env_i].load(),
+    )
+
+    prev_gae = acc.after(rev_t)[0].load()
+    delta = rew + gamma * next_val * non_term - val
+    cur_gae = delta + (gamma * gae_lambda) * non_term * prev_gae
+
+    store_acc = acc[0].store(cur_gae)
+    store_adv = adv_out.reshape(t_steps, n_envs)[t, env_i].store(cur_gae)
+    return (
+        UOp.group(store_acc, store_adv)
+        .end(rev_t, env_i)
+        .sink(arg=KernelInfo(name="gae_uop", opts_to_apply=()))
+    )
+
+
+def compute_gae_gpu(
+    rewards: Tensor,
+    values: Tensor,
+    terminals: Tensor,
+    last_values: Tensor,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[Tensor, Tensor]:
     t_steps, n_envs = rewards.shape
-    advantages = np.zeros((t_steps, n_envs), dtype=np.float32)
-    last_gae = np.zeros(n_envs, dtype=np.float32)
-    for t in reversed(range(t_steps)):
-        next_non_terminal = 1.0 - terminals[t].astype(np.float32)
-        next_val = last_values if t == t_steps - 1 else values[t + 1]
-        delta = rewards[t] + gamma * next_val * next_non_terminal - values[t]
-        last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
-        advantages[t] = last_gae
-    returns = advantages + values
-    return advantages, returns
+    adv = Tensor.empty(t_steps, n_envs, dtype=dtypes.float32, device=rewards.device)
+    adv = Tensor.custom_kernel(
+        adv,
+        rewards,
+        values,
+        terminals,
+        last_values,
+        fxn=lambda out, r, v, term, lv: gae_uop_kernel(
+            out, r, v, term, lv, t_steps, n_envs, gamma, gae_lambda
+        ),
+    )[0]
+    return adv, adv + values
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train a play-probe policy with @TinyJit PPO")
     parser.add_argument("--out", type=Path, required=True, help="Output checkpoint JSON path")
+    parser.add_argument("--cdylib", type=Path, default=None, help="In-process cdylib path (zero-copy)")
+    parser.add_argument("--num-envs", type=int, default=16, help="Number of envs when using --cdylib")
     parser.add_argument("--game-name", type=str, required=True)
     parser.add_argument("--adapter-version", type=str, default="1")
     parser.add_argument("--budget-steps", type=int, default=65536)
@@ -187,10 +335,12 @@ def main() -> int:
     cmd = args.target_cmd
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
-    if not cmd:
-        parser.error("provide the probe executable command after --")
-
-    client = VecBinaryClient(cmd)
+    if args.cdylib is not None:
+        client = NativeCdylibClient(args.cdylib, args.num_envs)
+    elif cmd:
+        client = VecBinaryClient(cmd)
+    else:
+        parser.error("provide either --cdylib <path.so> or the probe executable command after --")
     try:
         n_envs = client.num_envs
         obs_dim = client.obs_dim
@@ -216,9 +366,16 @@ def main() -> int:
             return actions.realize(), chosen_logp.realize(), values.realize()
 
         @TinyJit
-        def value_step(obs_t: Tensor) -> Tensor:
-            _, values = model.forward(obs_t)
-            return values.realize()
+        def gae_step(
+            rew_t: Tensor, val_t: Tensor, term_t: Tensor, last_obs_t: Tensor
+        ) -> tuple[Tensor, Tensor]:
+            _, last_vals = model.forward(last_obs_t)
+            adv, ret = compute_gae_gpu(
+                rew_t, val_t, term_t, last_vals, args.gamma, args.gae_lambda
+            )
+            flat_adv = adv.reshape(batch_size)
+            norm_adv = (flat_adv - flat_adv.mean()) / (flat_adv.std() + 1e-8)
+            return norm_adv.realize(), ret.reshape(batch_size).realize()
 
         @TinyJit
         def ppo_update(
@@ -288,18 +445,18 @@ def main() -> int:
                 term_buf[t] = terminals
                 total_steps += n_envs
 
-            last_values = value_step(Tensor(obs)).numpy()
-            advantages, returns = compute_gae(
-                rew_buf, val_buf, term_buf, last_values, args.gamma, args.gae_lambda
+            adv_t, ret_t = gae_step(
+                Tensor(rew_buf),
+                Tensor(val_buf),
+                Tensor(term_buf.astype(np.float32)),
+                Tensor(obs),
             )
-
             flat_obs = obs_buf.reshape(batch_size, obs_dim)
             flat_mask = mask_buf.reshape(batch_size, act_dim)
             flat_act = act_buf.reshape(batch_size)
             flat_logp = logp_buf.reshape(batch_size)
-            flat_adv = advantages.reshape(batch_size)
-            flat_adv = (flat_adv - flat_adv.mean()) / (flat_adv.std() + 1e-8)
-            flat_ret = returns.reshape(batch_size)
+            flat_adv = adv_t.numpy()
+            flat_ret = ret_t.numpy()
             flat_one_hot = np.eye(act_dim, dtype=np.float32)[flat_act]
 
             with Context(TRAINING=1):
