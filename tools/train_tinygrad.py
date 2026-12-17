@@ -418,6 +418,13 @@ def main() -> int:
             loss = policy_loss + args.vf_coef * value_loss - args.ent_coef * entropy
             opt.zero_grad()
             loss.backward()
+            params = nn.state.get_parameters(model)
+            grad_sq = sum((p.grad * p.grad).sum() for p in params if p.grad is not None)
+            grad_norm = grad_sq.sqrt()
+            clip_scale = (0.5 / (grad_norm + 1e-6)).clip(0.0, 1.0)
+            for p in params:
+                if p.grad is not None:
+                    p.grad = p.grad * clip_scale
             opt.step()
             return loss.realize()
 
