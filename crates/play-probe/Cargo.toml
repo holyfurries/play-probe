@@ -10,12 +10,21 @@ description = "Deterministic automated game probing and invariant testing"
 [features]
 default = []
 bevy = ["dep:bevy"]
+cli = ["dep:clap", "dep:serde_json"]
 
 [dependencies]
 play-probe-core = { workspace = true }
 play-probe-policies = { workspace = true }
+serde = { workspace = true }
 bevy = { version = "0.20", default-features = false, optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[[bin]]
+name = "play-probe"
+path = "src/bin/play-probe.rs"
+required-features = ["cli"]
 
 [[example]]
 name = "closed_door"
-required-features = ["bevy"]
+required-features = ["bevy", "cli"]

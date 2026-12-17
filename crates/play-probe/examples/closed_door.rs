@@ -1,23 +1,28 @@
-//! Standalone headless Bevy example with a deliberate closed-door bug.
+//! Standalone headless Bevy example with a deliberate closed-door bug,
+//! wired to the `play-probe` CLI runner.
 //!
-//! A player walks on a 1D corridor `0..=6` with a locked door at `x = 3` and a
-//! switch at `x = 1`. Walking checks `x = 3` when the door is closed, but
-//! `DashRight` jumps two tiles at once and forgets to check the intermediate
-//! tile — so dashing from `x = 2` crosses the closed door into `x = 4`.
+//! Run:
+//!   cargo run -p play-probe --features bevy,cli --example closed_door -- run --seed 0 --episodes 16 --out /tmp/closed-door-run
+//! Replay:
+//!   cargo run -p play-probe --features bevy,cli --example closed_door -- replay /tmp/closed-door-run/traces/seed-1.json --minimize
+
+use std::process::ExitCode;
 
 use bevy::app::{App, FixedUpdate};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::ResMut;
 use bevy::ecs::world::World;
-use play_probe::bevy::{BevyGame, BevyProbe};
-use play_probe::{Assertions, CampaignConfig, Outcome, RandomPolicy, SeedRng};
+use play_probe::bevy::BevyGame;
+use play_probe::cli::{AdapterMeta, run_bevy_cli};
+use play_probe::{Assertions, Outcome, SeedRng};
+use serde::{Deserialize, Serialize};
 
 // --- Game code (independent of play-probe) ----------------------------------
 
 const DOOR_X: i32 = 3;
 const GOAL_X: i32 = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Command {
     Left,
     Right,
@@ -91,7 +96,7 @@ fn step_simulation(mut room: ResMut<RoomState>, mut pending: ResMut<PendingComma
     }
 }
 
-// --- play-probe adapter (< 60 lines) ----------------------------------------
+// --- play-probe adapter (< 65 lines) ----------------------------------------
 
 struct ClosedDoorProbe;
 
@@ -162,40 +167,10 @@ impl BevyGame for ClosedDoorProbe {
     }
 }
 
-// --- Runner -----------------------------------------------------------------
-
-fn main() {
-    let config = CampaignConfig {
-        seed_start: 0,
-        seed_count: 16,
-        max_steps_per_episode: 32,
-    };
-    let probe = BevyProbe::<ClosedDoorProbe>::new(config);
-    let mut policy = RandomPolicy;
-    let report = probe.run(&mut policy);
-
-    assert!(
-        !report.failing_traces.is_empty(),
-        "expected campaign to find the closed-door bug"
-    );
-
-    let first = &report.failing_traces[0];
-    let shrunk = BevyProbe::<ClosedDoorProbe>::shrink(first, 64);
-
-    let r1 = BevyProbe::<ClosedDoorProbe>::replay(shrunk.seed, &shrunk.actions);
-    let r2 = BevyProbe::<ClosedDoorProbe>::replay(shrunk.seed, &shrunk.actions);
-    assert!(
-        r1.failed && r2.failed,
-        "shrunk trace must reproduce failure"
-    );
-    assert_eq!(
-        r1.final_hash, r2.final_hash,
-        "replaying the same trace twice must produce identical state hashes"
-    );
-
-    println!(
-        "Found closed-door bug on seed {} ({} steps -> shrunk to {} steps, hash {:#018x})",
-        shrunk.seed, first.steps, shrunk.steps, r1.final_hash
-    );
-    println!("Shrunk actions: {:?}", shrunk.actions);
+fn main() -> ExitCode {
+    run_bevy_cli::<ClosedDoorProbe>(AdapterMeta {
+        game_name: "closed_door".to_owned(),
+        game_version: env!("CARGO_PKG_VERSION").to_owned(),
+        adapter_version: "1".to_owned(),
+    })
 }

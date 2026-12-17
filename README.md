@@ -6,9 +6,45 @@ Inspired by Antithesis-style simulation testing (`always` / `sometimes` assertio
 
 ## Workspace
 
-- `crates/core` (`play-probe-core`): `Environment` trait, seeded PRNG, `always` / `sometimes` assertion tracking, trace recording, and campaign runner.
+- `crates/play-probe` (`play-probe`): public facade re-exporting core and policies, optional headless `bevy` adapter (`--features bevy`), and shared `cli` runner + `play-probe` wrapper binary (`--features cli`).
+- `crates/core` (`play-probe-core`): `Environment` trait, seeded PRNG, `always` / `sometimes` assertion tracking, trace recording, and campaign runner (no Bevy dependency).
 - `crates/policies` (`play-probe-policies`): `RandomPolicy`, normalized UCT `MctsPolicy`, and `ActionPrior` / PUCT `GuidedMctsPolicy`.
 - `crates/jev` (`play-probe-jev`): opt-in TypeSafe System One (Jev) policy, PUCT prior with menu-aware caching, and optional `async` concurrent campaign runner.
+
+## Quickstart (Bevy + CLI)
+
+Implement `play_probe::bevy::BevyGame` in a game-owned probe target and call `play_probe::cli::run_bevy_cli` from `main()` (see [crates/play-probe/examples/closed_door.rs](crates/play-probe/examples/closed_door.rs) for a complete ~60-line adapter).
+
+Run a seeded campaign against the standalone example:
+
+```sh
+cargo run -p play-probe --features bevy,cli --example closed_door -- \
+  run --seed 0 --episodes 16 --max-steps 32 --out /tmp/closed-door-run
+```
+
+Replay and minimize a failing trace (preserves the original trace and writes `<trace>.minimized.json`):
+
+```sh
+cargo run -p play-probe --features bevy,cli --example closed_door -- \
+  replay /tmp/closed-door-run/traces/seed-1.json --minimize
+```
+
+Or invoke any configured Cargo target through the thin `play-probe` wrapper:
+
+```sh
+cargo run -p play-probe --features cli --bin play-probe -- \
+  --package play-probe --features bevy,cli --example closed_door \
+  run --seed 0 --episodes 16 --out /tmp/closed-door-run
+```
+
+### CI exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All assertions passed (or a previously failing trace now passes after a fix) |
+| `1` | One or more `always` assertions failed (or a failing trace reproduced) |
+| `2` | Replay diverged from the recorded trace (illegal action or state hash mismatch) |
+| `3` | Runner or input error (bad arguments, unreadable/incompatible trace, I/O error) |
 
 ## Swarm campaigns
 

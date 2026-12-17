@@ -1,0 +1,255 @@
+#![cfg(all(feature = "bevy", feature = "cli"))]
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+
+use bevy::app::{App, FixedUpdate};
+use bevy::ecs::resource::Resource;
+use bevy::ecs::system::ResMut;
+use bevy::ecs::world::World;
+use play_probe::bevy::{BevyEnv, BevyGame};
+use play_probe::cli::{AdapterMeta, SavedTrace, Summary, exit_code, run_cli_from};
+use play_probe::{Assertions, SeedRng};
+use serde::{Deserialize, Serialize};
+
+const DOOR_X: i32 = 3;
+const GOAL_X: i32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Command {
+    Left,
+    Right,
+    DashRight,
+    ToggleSwitch,
+}
+
+#[derive(Resource, Default)]
+struct PendingCommand(Option<Command>);
+
+#[derive(Resource)]
+struct RoomState {
+    player_x: i32,
+    door_open: bool,
+    crossed_closed_door: bool,
+    ticks: u32,
+    fix_door_bug: bool,
+}
+
+fn step_room(mut room: ResMut<RoomState>, mut pending: ResMut<PendingCommand>) {
+    let Some(cmd) = pending.0.take() else {
+        return;
+    };
+    room.ticks += 1;
+    let prev_x = room.player_x;
+    match cmd {
+        Command::Left => {
+            let next = (room.player_x - 1).max(0);
+            if room.door_open || next != DOOR_X {
+                room.player_x = next;
+            }
+        }
+        Command::Right => {
+            let next = (room.player_x + 1).min(GOAL_X);
+            if room.door_open || next != DOOR_X {
+                room.player_x = next;
+            }
+        }
+        Command::DashRight => {
+            let next = (room.player_x + 2).min(GOAL_X);
+            let crosses_closed = !room.door_open && prev_x < DOOR_X && next >= DOOR_X;
+            if room.fix_door_bug && crosses_closed {
+                room.player_x = DOOR_X - 1;
+            } else if room.door_open || next != DOOR_X {
+                room.player_x = next;
+            }
+        }
+        Command::ToggleSwitch => {
+            if room.player_x == 1 {
+                room.door_open = !room.door_open;
+            }
+        }
+    }
+    if !room.door_open && prev_x < DOOR_X && room.player_x > DOOR_X {
+        room.crossed_closed_door = true;
+    }
+}
+
+struct DoorGame<const FIXED: bool>;
+
+impl<const FIXED: bool> BevyGame for DoorGame<FIXED> {
+    type Action = Command;
+
+    fn build_app(seed: u64) -> App {
+        let mut rng = SeedRng::new(seed);
+        let mut app = App::new();
+        app.insert_resource(RoomState {
+            player_x: rng.next_usize(3) as i32,
+            door_open: false,
+            crossed_closed_door: false,
+            ticks: 0,
+            fix_door_bug: FIXED,
+        });
+        app.insert_resource(PendingCommand::default());
+        app.add_systems(FixedUpdate, step_room);
+        app
+    }
+
+    fn legal_actions(world: &World, out: &mut Vec<Self::Action>) {
+        let room = world.resource::<RoomState>();
+        if room.player_x > 0 {
+            out.push(Command::Left);
+        }
+        if room.player_x < GOAL_X {
+            out.push(Command::Right);
+            out.push(Command::DashRight);
+        }
+        if room.player_x == 1 {
+            out.push(Command::ToggleSwitch);
+        }
+    }
+
+    fn submit_action(world: &mut World, action: &Self::Action) {
+        world.resource_mut::<PendingCommand>().0 = Some(*action);
+    }
+
+    fn step_app(app: &mut App) {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+
+    fn is_terminal(world: &World) -> bool {
+        let room = world.resource::<RoomState>();
+        room.player_x == GOAL_X || room.crossed_closed_door
+    }
+
+    fn check(world: &World, assertions: &mut Assertions) {
+        let room = world.resource::<RoomState>();
+        assertions.always("never_cross_closed_door", !room.crossed_closed_door);
+    }
+
+    fn state_hash(world: &World) -> u64 {
+        let room = world.resource::<RoomState>();
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for v in [
+            room.player_x as u64,
+            u64::from(room.door_open),
+            u64::from(room.crossed_closed_door),
+            u64::from(room.ticks),
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+}
+
+fn meta() -> AdapterMeta {
+    AdapterMeta {
+        game_name: "closed_door".to_owned(),
+        game_version: "0.1.0".to_owned(),
+        adapter_version: "1".to_owned(),
+    }
+}
+
+fn temp_out_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("play-probe-e2e-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn args(list: &[&str]) -> Vec<OsString> {
+    list.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn find_replay_minimize_fix_and_detect_divergence() {
+    let out_dir = temp_out_dir("loop");
+    let out_str = out_dir.to_str().unwrap();
+
+    // 1. Broken game fails and writes manifest, summary, and traces.
+    let code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "run",
+            "--seed",
+            "0",
+            "--episodes",
+            "16",
+            "--max-steps",
+            "32",
+            "--out",
+            out_str,
+        ]),
+        meta(),
+        |env, a| DoorGame::<false>::check(env.world(), a),
+    );
+    assert_eq!(code, exit_code::ASSERTION_FAILED);
+    assert!(out_dir.join("manifest.json").exists());
+
+    let summary: Summary =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("summary.json")).unwrap()).unwrap();
+    assert!(!summary.passed);
+    assert!(!summary.findings.is_empty());
+
+    let trace_path = out_dir.join(&summary.findings[0].trace_file);
+    let trace_str = trace_path.to_str().unwrap();
+    let original_bytes = fs::read(&trace_path).unwrap();
+
+    // 2. Replaying on the broken game reproduces the failure and minimizes it
+    //    without mutating the original trace file.
+    let replay_code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&["play-probe", "replay", trace_str, "--minimize"]),
+        meta(),
+        |env, a| DoorGame::<false>::check(env.world(), a),
+    );
+    assert_eq!(replay_code, exit_code::ASSERTION_FAILED);
+    assert_eq!(fs::read(&trace_path).unwrap(), original_bytes);
+
+    let min_path = trace_path.with_file_name(format!(
+        "{}.minimized.json",
+        trace_path.file_stem().unwrap().to_str().unwrap()
+    ));
+    assert!(min_path.exists());
+
+    // 3. Replaying the same trace on the repaired game passes the assertion.
+    let fixed_code = run_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&["play-probe", "replay", trace_str]),
+        meta(),
+        |env, a| DoorGame::<true>::check(env.world(), a),
+    );
+    assert_eq!(fixed_code, exit_code::PASS);
+
+    // 4. Tampering with the recorded hash triggers replay divergence (exit 2).
+    let mut tampered: SavedTrace<Command> = serde_json::from_slice(&original_bytes).unwrap();
+    tampered.final_hash ^= 0xdead_beef;
+    let tampered_path = out_dir.join("tampered.json");
+    fs::write(
+        &tampered_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let div_code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&["play-probe", "replay", tampered_path.to_str().unwrap()]),
+        meta(),
+        |env, a| DoorGame::<false>::check(env.world(), a),
+    );
+    assert_eq!(div_code, exit_code::REPLAY_DIVERGENCE);
+
+    // 5. Wrong game name triggers runner error (exit 3).
+    let mut wrong_game: SavedTrace<Command> = serde_json::from_slice(&original_bytes).unwrap();
+    wrong_game.game_name = "other_game".to_owned();
+    let wrong_path = out_dir.join("wrong-game.json");
+    fs::write(
+        &wrong_path,
+        serde_json::to_string_pretty(&wrong_game).unwrap(),
+    )
+    .unwrap();
+    let err_code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&["play-probe", "replay", wrong_path.to_str().unwrap()]),
+        meta(),
+        |env, a| DoorGame::<false>::check(env.world(), a),
+    );
+    assert_eq!(err_code, exit_code::RUNNER_ERROR);
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

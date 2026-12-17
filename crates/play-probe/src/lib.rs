@@ -18,3 +18,6 @@ pub use play_probe_policies::{
 
 #[cfg(feature = "bevy")]
 pub mod bevy;
+
+#[cfg(feature = "cli")]
+pub mod cli;
