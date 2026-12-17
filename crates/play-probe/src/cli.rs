@@ -1,6 +1,7 @@
 //! Shared CLI runner and versioned artifact serialization for game-owned
 //! `play-probe` executables.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use play_probe_core::{
-    Assertions, CampaignConfig, Environment, Outcome, minimize_failure, replay_checked,
-    run_campaign_parallel,
+    Assertions, CampaignConfig, Environment, Outcome, PropertyKind, minimize_failure,
+    replay_checked, run_campaign_parallel,
 };
 use play_probe_policies::RandomPolicy;
 use serde::de::DeserializeOwned;
@@ -68,6 +69,26 @@ pub struct FindingSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PropertySummary {
+    pub name: String,
+    pub kind: PropertyKind,
+    pub satisfied: bool,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub seeds_hit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeSummary {
+    pub seed: u64,
+    pub outcome: Outcome,
+    pub steps: usize,
+    pub score: f64,
+    pub reached: Vec<String>,
+    pub failures: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Summary {
     pub schema_version: u32,
     pub passed: bool,
@@ -75,6 +96,22 @@ pub struct Summary {
     pub failed_episodes: usize,
     pub timed_out_episodes: usize,
     pub no_action_episodes: usize,
+    #[serde(default)]
+    pub wins: usize,
+    #[serde(default)]
+    pub losses: usize,
+    #[serde(default)]
+    pub score_min: f64,
+    #[serde(default)]
+    pub score_mean: f64,
+    #[serde(default)]
+    pub score_max: f64,
+    #[serde(default)]
+    pub properties: Vec<PropertySummary>,
+    #[serde(default)]
+    pub action_counts: Vec<(String, usize)>,
+    #[serde(default)]
+    pub episodes: Vec<EpisodeSummary>,
     pub findings: Vec<FindingSummary>,
 }
 
@@ -279,7 +316,55 @@ where
 
     let timed_out = report.count(Outcome::Timeout);
     let no_actions = report.count(Outcome::NoActions);
-    let passed = findings.is_empty();
+    let wins = report.count(Outcome::Win);
+    let losses = report.count(Outcome::Loss);
+    let properties: Vec<PropertySummary> = report
+        .assertions
+        .properties()
+        .iter()
+        .map(|(name, stats)| PropertySummary {
+            name: name.clone(),
+            kind: stats.kind,
+            satisfied: stats.is_satisfied(),
+            passed_count: stats.passed_count,
+            failed_count: stats.failed_count,
+            seeds_hit: if stats.kind == PropertyKind::Sometimes {
+                report.coverage(name)
+            } else {
+                report
+                    .episodes
+                    .iter()
+                    .filter(|e| !e.failures.contains(name))
+                    .count()
+            },
+        })
+        .collect();
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for ep in &report.episodes {
+        for act in &ep.trace.actions {
+            let label = format!("{act:?}");
+            let key = label.split('(').next().unwrap_or(&label).to_owned();
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    let mut action_counts: Vec<(String, usize)> = counts.into_iter().collect();
+    action_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    let episodes: Vec<EpisodeSummary> = report
+        .episodes
+        .iter()
+        .map(|ep| EpisodeSummary {
+            seed: ep.trace.seed,
+            outcome: ep.outcome,
+            steps: ep.trace.steps,
+            score: ep.trace.terminal_score,
+            reached: ep.reached.clone(),
+            failures: ep.failures.clone(),
+        })
+        .collect();
+
+    let passed = findings.is_empty() && report.assertions.is_passing();
     let summary = Summary {
         schema_version: SCHEMA_VERSION,
         passed,
@@ -287,6 +372,14 @@ where
         failed_episodes: findings.len(),
         timed_out_episodes: timed_out,
         no_action_episodes: no_actions,
+        wins,
+        losses,
+        score_min: report.score_min,
+        score_mean: report.score_mean,
+        score_max: report.score_max,
+        properties,
+        action_counts,
+        episodes,
         findings: findings.clone(),
     };
     if let Err(err) = write_json(&out_dir.join("summary.json"), &summary) {

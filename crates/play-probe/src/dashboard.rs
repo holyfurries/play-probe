@@ -4,11 +4,13 @@
 //! Strictly read-only, scoped to the selected run root, and never executes
 //! commands from the browser.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 
+use play_probe_core::PropertyKind;
 use rstml_ssr::{TrustedHtml, html};
 use serde_json::Value;
 
@@ -48,9 +50,11 @@ impl Response {
     }
 }
 
-/// Bind to `127.0.0.1:<port>` and serve campaign artifacts under `root`.
-pub fn serve(root: &Path, port: u16) -> std::io::Result<()> {
+/// Bind to `127.0.0.1:<port>` and serve campaign artifacts under `root`
+/// (with an optional `baseline` run directory for matched-seed A/B diffs).
+pub fn serve(root: &Path, baseline: Option<&Path>, port: u16) -> std::io::Result<()> {
     let canonical_root = fs::canonicalize(root)?;
+    let canonical_baseline = baseline.map(fs::canonicalize).transpose()?;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener = TcpListener::bind(addr)?;
     println!(
@@ -59,12 +63,16 @@ pub fn serve(root: &Path, port: u16) -> std::io::Result<()> {
     );
 
     for stream in listener.incoming().flatten() {
-        let _ = handle_connection(stream, &canonical_root);
+        let _ = handle_connection(stream, &canonical_root, canonical_baseline.as_deref());
     }
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    root: &Path,
+    baseline: Option<&Path>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -78,7 +86,7 @@ fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> 
     let resp = if method != "GET" {
         Response::text(405, "Method Not Allowed")
     } else {
-        handle_request(root, path)
+        handle_request_with_baseline(root, baseline, path)
     };
 
     let reason = match resp.status {
@@ -102,8 +110,13 @@ fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> 
 
 /// Pure request router (testable without opening a socket).
 pub fn handle_request(root: &Path, path: &str) -> Response {
+    handle_request_with_baseline(root, None, path)
+}
+
+/// Pure request router with an optional baseline run directory for A/B diffs.
+pub fn handle_request_with_baseline(root: &Path, baseline: Option<&Path>, path: &str) -> Response {
     if path == "/" {
-        return render_overview(root);
+        return render_overview(root, baseline);
     }
     if let Some(file) = path.strip_prefix("/trace/") {
         return render_trace(root, file);
@@ -135,7 +148,7 @@ fn resolve_trace_path(root: &Path, filename: &str) -> Result<PathBuf, Response> 
     Ok(canonical_file)
 }
 
-fn render_overview(root: &Path) -> Response {
+fn render_overview(root: &Path, baseline_dir: Option<&Path>) -> Response {
     let manifest: Manifest = match fs::read_to_string(root.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -150,6 +163,11 @@ fn render_overview(root: &Path) -> Response {
         Some(s) => s,
         None => return Response::text(404, "summary.json not found in run root"),
     };
+    let baseline: Option<Summary> = baseline_dir.and_then(|dir| {
+        fs::read_to_string(dir.join("summary.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    });
 
     let status_label = if summary.passed { "PASS" } else { "FAIL" };
     let badge_class = if summary.passed {
@@ -158,9 +176,132 @@ fn render_overview(root: &Path) -> Response {
         "badge badge-fail"
     };
     let root_display = root.display().to_string();
+    let score_summary = format!(
+        "min {:.2} · mean {:.2} · max {:.2}",
+        summary.score_min, summary.score_mean, summary.score_max
+    );
+
+    // 1. Properties table (always + sometimes)
+    let prop_rows: Vec<_> = summary
+        .properties
+        .iter()
+        .map(|p| {
+            let kind = match p.kind {
+                PropertyKind::Always => "always",
+                PropertyKind::Sometimes => "sometimes",
+            };
+            let (st_label, st_class) = if p.satisfied {
+                ("PASS", "badge badge-pass")
+            } else if p.kind == PropertyKind::Sometimes {
+                ("UNHIT", "badge badge-warn")
+            } else {
+                ("FAIL", "badge badge-fail")
+            };
+            let coverage = format!("{}/{} seeds", p.seeds_hit, summary.episodes_run);
+            let checks = format!("{} pass / {} fail", p.passed_count, p.failed_count);
+            html! {
+                <tr>
+                    <td><span class={st_class}>{st_label}</span></td>
+                    <td><code>{kind}</code></td>
+                    <td><code>{&p.name}</code></td>
+                    <td>{coverage}</td>
+                    <td>{checks}</td>
+                </tr>
+            }
+        })
+        .collect();
+
+    // 2. Action coverage table
+    let total_actions: usize = summary.action_counts.iter().map(|(_, c)| *c).sum();
+    let action_rows: Vec<_> = summary
+        .action_counts
+        .iter()
+        .take(15)
+        .map(|(name, count)| {
+            let pct = if total_actions > 0 {
+                format!("{:.1}%", (*count as f64) * 100.0 / (total_actions as f64))
+            } else {
+                "0.0%".to_owned()
+            };
+            html! {
+                <tr>
+                    <td><code>{name}</code></td>
+                    <td>{*count}</td>
+                    <td>{pct}</td>
+                </tr>
+            }
+        })
+        .collect();
+
+    // 3. Matched-seed A/B diff section (when --baseline is provided)
+    let ab_section = baseline.map(|base| {
+        let base_scores: BTreeMap<u64, f64> =
+            base.episodes.iter().map(|e| (e.seed, e.score)).collect();
+        let mut matched = 0_usize;
+        let mut sum_a = 0.0;
+        let mut sum_b = 0.0;
+        let mut b_wins = 0_usize;
+        let mut a_wins = 0_usize;
+        let mut ties = 0_usize;
+        for ep in &summary.episodes {
+            if let Some(&sa) = base_scores.get(&ep.seed) {
+                matched += 1;
+                sum_a += sa;
+                sum_b += ep.score;
+                let d = ep.score - sa;
+                if d > f64::EPSILON {
+                    b_wins += 1;
+                } else if d < -f64::EPSILON {
+                    a_wins += 1;
+                } else {
+                    ties += 1;
+                }
+            }
+        }
+        let (ma, mb, delta) = if matched > 0 {
+            let n = matched as f64;
+            (sum_a / n, sum_b / n, (sum_b - sum_a) / n)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let line = format!(
+            "{matched} matched seeds · mean {delta:+.2} ({ma:.2} -> {mb:.2}) · W/L/T {b_wins}/{a_wins}/{ties}"
+        );
+        html! {
+            <section>
+                <h2>"Matched-Seed A/B Comparison (vs baseline)"</h2>
+                <p class="summary"><code>{line}</code></p>
+            </section>
+        }
+    });
+
+    // 4. Episode table (first 32 episodes)
+    let ep_rows: Vec<_> = summary
+        .episodes
+        .iter()
+        .take(32)
+        .map(|ep| {
+            let outcome = format!("{:?}", ep.outcome);
+            let score = format!("{:.2}", ep.score);
+            let reached = if ep.reached.is_empty() {
+                "—".to_owned()
+            } else {
+                ep.reached.join(", ")
+            };
+            html! {
+                <tr>
+                    <td>{ep.seed}</td>
+                    <td><code>{outcome}</code></td>
+                    <td>{ep.steps}</td>
+                    <td>{score}</td>
+                    <td><code>{reached}</code></td>
+                </tr>
+            }
+        })
+        .collect();
 
     let findings_section = if summary.findings.is_empty() {
-        html! { <p>"No failing assertions in this campaign."</p> }
+        html! { <p>"No failing `always` assertions in this campaign."</p> }
     } else {
         let rows: Vec<_> = summary
             .findings
@@ -221,13 +362,58 @@ fn render_overview(root: &Path) -> Response {
                 <section class="summary">
                     <span class={badge_class}>{status_label}</span>
                     <span>"Episodes: " {summary.episodes_run}</span>
-                    <span>"Failed: " {summary.failed_episodes}</span>
-                    <span>"Timeouts: " {summary.timed_out_episodes}</span>
-                    <span>"NoActions: " {summary.no_action_episodes}</span>
+                    <span>"Win: " {summary.wins}</span>
+                    <span>"Loss: " {summary.losses}</span>
+                    <span>"Timeout: " {summary.timed_out_episodes}</span>
+                    <span>"Score: " {score_summary}</span>
+                </section>
+                {ab_section}
+                <section>
+                    <h2>"Properties (always / sometimes)"</h2>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>"Status"</th>
+                                <th>"Kind"</th>
+                                <th>"Property"</th>
+                                <th>"Coverage"</th>
+                                <th>"Checks"</th>
+                            </tr>
+                        </thead>
+                        <tbody>{prop_rows}</tbody>
+                    </table>
                 </section>
                 <section>
                     <h2>"Findings"</h2>
                     {findings_section}
+                </section>
+                <section>
+                    <h2>"Action Coverage (" {total_actions} " total)"</h2>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>"Action"</th>
+                                <th>"Count"</th>
+                                <th>"Share"</th>
+                            </tr>
+                        </thead>
+                        <tbody>{action_rows}</tbody>
+                    </table>
+                </section>
+                <section>
+                    <h2>"Episodes (showing up to 32)"</h2>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>"Seed"</th>
+                                <th>"Outcome"</th>
+                                <th>"Steps"</th>
+                                <th>"Score"</th>
+                                <th>"Reached"</th>
+                            </tr>
+                        </thead>
+                        <tbody>{ep_rows}</tbody>
+                    </table>
                 </section>
             </body>
         </html>
@@ -323,6 +509,7 @@ body { font-family: system-ui, sans-serif; max-width: 960px; margin: 2rem auto; 
 .badge { color: #fff; font-weight: 700; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.85rem; }
 .badge-pass { background: #15803d; }
 .badge-fail { background: #b91c1c; }
+.badge-warn { background: #b45309; }
 table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; }
 th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #e4e4e7; font-size: 0.9rem; }
 code { background: #f4f4f5; padding: 0.1rem 0.3rem; border-radius: 3px; font-size: 0.85rem; }

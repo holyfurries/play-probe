@@ -39,12 +39,17 @@ fn main() -> ExitCode {
         let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
         if raw_args.first().and_then(|s| s.to_str()) == Some("dashboard") {
             let mut root = std::path::PathBuf::from("play-probe-out");
+            let mut baseline: Option<std::path::PathBuf> = None;
             let mut port: u16 = 7878;
             let mut i = 1;
             while i < raw_args.len() {
                 match raw_args[i].to_str() {
                     Some("--root") if i + 1 < raw_args.len() => {
                         root = std::path::PathBuf::from(&raw_args[i + 1]);
+                        i += 2;
+                    }
+                    Some("--baseline") if i + 1 < raw_args.len() => {
+                        baseline = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                         i += 2;
                     }
                     Some("--port") if i + 1 < raw_args.len() => {
@@ -60,7 +65,7 @@ fn main() -> ExitCode {
                     _ => i += 1,
                 }
             }
-            return match play_probe::dashboard::serve(&root, port) {
+            return match play_probe::dashboard::serve(&root, baseline.as_deref(), port) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("dashboard error: {err}");
