@@ -18,7 +18,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import os
 import numpy as np
+
+# On NixOS, libcuda.so lives in /run/opengl-driver/lib; tell tinygrad via CUDA_PATH
+# instead of setting LD_LIBRARY_PATH.
+if "CUDA_PATH" not in os.environ and Path("/run/opengl-driver/lib/libcuda.so").exists():
+    os.environ["CUDA_PATH"] = "/run/opengl-driver/lib/libcuda.so"
+
 from tinygrad import Context, Tensor, TinyJit, UOp, dtypes, nn
 from tinygrad.dtype import AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo
