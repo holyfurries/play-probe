@@ -16,6 +16,8 @@ pub use play_probe_policies::{
     ActionPrior, GuidedMctsPolicy, Hierarchy, MctsPolicy, RandomPolicy, SearchProfile,
 };
 
+pub mod learn;
+
 #[cfg(feature = "bevy")]
 pub mod bevy;
 

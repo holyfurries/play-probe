@@ -165,6 +165,49 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
     }
 }
 
+/// Optional learning extension for a [`BevyGame`].
+///
+/// Implement this on your game adapter alongside [`BevyGame`] so
+/// `BevyEnv<Self>` automatically implements [`crate::learn::LearnEnv`].
+pub trait BevyLearnGame: BevyGame
+where
+    Self::Action: PartialEq,
+{
+    fn obs_dim() -> usize;
+    fn action_count() -> usize;
+    fn action_from_id(id: usize) -> Option<Self::Action>;
+    fn observe(&self, world: &World, out: &mut [f32]);
+
+    fn step_reward(&self, world: &World, prev_score: f64) -> f32 {
+        (self.score(world) - prev_score) as f32
+    }
+}
+
+impl<G: BevyLearnGame> crate::learn::LearnEnv for BevyEnv<G>
+where
+    G::Action: PartialEq,
+{
+    fn obs_dim() -> usize {
+        G::obs_dim()
+    }
+
+    fn action_count() -> usize {
+        G::action_count()
+    }
+
+    fn action_from_id(id: usize) -> Option<Self::Action> {
+        G::action_from_id(id)
+    }
+
+    fn observe(&self, out: &mut [f32]) {
+        self.game.observe(self.app.world(), out);
+    }
+
+    fn step_reward(&self, prev_score: f64) -> f32 {
+        self.game.step_reward(self.app.world(), prev_score)
+    }
+}
+
 /// Thin runner that wires a [`BevyGame`] into `play-probe-core`'s campaign,
 /// replay, and shrinking functions.
 pub struct BevyProbe<G: BevyGame> {
