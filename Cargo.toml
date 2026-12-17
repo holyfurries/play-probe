@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/policies", "crates/jev"]
+members = ["crates/core", "crates/policies", "crates/jev", "crates/play-probe"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,4 +11,5 @@ repository = "https://github.com/holyfurries/play-probe"
 
 [workspace.dependencies]
 play-probe-core = { path = "crates/core" }
+play-probe-policies = { path = "crates/policies" }
 serde = { version = "1", features = ["derive"] }

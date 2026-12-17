@@ -1,0 +1,20 @@
+//! Public facade for `play-probe`.
+//!
+//! Re-exports `play-probe-core` and `play-probe-policies`, and provides an
+//! optional `bevy` integration behind the `bevy` feature flag.
+
+pub use play_probe_core as core;
+pub use play_probe_policies as policies;
+
+pub use play_probe_core::{
+    AbComparison, Assertions, CampaignConfig, CampaignReport, Environment, Episode, Outcome,
+    PairedScores, Policy, PropertyKind, PropertyStats, SeedRng, Trace, compare_campaigns,
+    minimize_failure, replay_trace, run_campaign, run_campaign_parallel,
+    run_campaign_parallel_with, shrink_trace,
+};
+pub use play_probe_policies::{
+    ActionPrior, GuidedMctsPolicy, Hierarchy, MctsPolicy, RandomPolicy, SearchProfile,
+};
+
+#[cfg(feature = "bevy")]
+pub mod bevy;
