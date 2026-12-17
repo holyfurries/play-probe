@@ -259,6 +259,20 @@ fn checkpoint_evaluates_disjoint_eval_seeds_and_verifies_replays() {
     .expect("evaluation and replay verification should succeed");
     assert_eq!(report.seeds_evaluated, 5);
     assert_eq!(report.replay_verified, 5);
+
+    // Same checkpoint works directly as a `Policy<E>` in `run_campaign`.
+    let mut policy_ckpt = ckpt;
+    let campaign = play_probe::run_campaign::<BevyEnv<DoorLearnGame>, _, _>(
+        &play_probe::CampaignConfig {
+            seed_start: 200,
+            seed_count: 5,
+            max_steps_per_episode: 16,
+        },
+        &mut policy_ckpt,
+        |env, a| env.check(a),
+    );
+    assert_eq!(campaign.episodes_run, 5);
+    assert!(!campaign.failing_traces.is_empty());
 }
 
 #[cfg(feature = "cli")]

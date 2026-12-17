@@ -314,6 +314,35 @@ impl PolicyCheckpoint {
     }
 }
 
+impl<E: LearnEnv> play_probe_core::Policy<E> for PolicyCheckpoint
+where
+    E::Action: PartialEq,
+{
+    fn select_action(
+        &mut self,
+        env: &E,
+        actions: &[E::Action],
+        _rng: &mut play_probe_core::SeedRng,
+    ) -> usize {
+        let mut obs = vec![0.0_f32; E::obs_dim()];
+        let mut mask = vec![0_u8; E::action_count()];
+        env.observe(&mut obs);
+        for (id, slot) in mask.iter_mut().enumerate() {
+            let allowed = E::action_from_id(id).is_some_and(|a| actions.contains(&a));
+            *slot = u8::from(allowed);
+        }
+        let chosen_id = self
+            .select_action_id(&obs, &mask)
+            .expect("PolicyCheckpoint::select_action requires at least one legal action");
+        let chosen_action =
+            E::action_from_id(chosen_id).expect("chosen action_id must map to an Action");
+        actions
+            .iter()
+            .position(|a| a == &chosen_action)
+            .expect("chosen action must be in the supplied legal menu")
+    }
+}
+
 /// Request message for the line-delimited JSON stdio learning bridge.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -830,6 +859,7 @@ impl VecEnv {
     }
 
     /// Zero-copy parallel step directly into caller-provided flat buffers.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_into(
         &self,
         action_ids: &[u32],
