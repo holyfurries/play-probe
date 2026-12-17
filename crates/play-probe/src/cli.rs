@@ -37,6 +37,16 @@ pub struct AdapterMeta {
     pub adapter_version: String,
 }
 
+impl AdapterMeta {
+    pub fn new(game_name: impl Into<String>, game_version: impl Into<String>) -> Self {
+        Self {
+            game_name: game_name.into(),
+            game_version: game_version.into(),
+            adapter_version: "1".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
