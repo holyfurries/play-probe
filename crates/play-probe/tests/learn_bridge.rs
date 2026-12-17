@@ -6,7 +6,8 @@ use bevy::ecs::system::ResMut;
 use bevy::ecs::world::World;
 use play_probe::bevy::{BevyEnv, BevyGame, BevyLearnGame};
 use play_probe::learn::{
-    AbiSpec, CheckpointMeta, EnvWorker, LearnError, SeedSplits, StepFrame, verify_direct_vs_bridged,
+    AbiSpec, CheckpointMeta, EnvWorker, LearnError, LinearLayer, PolicyCheckpoint, SeedSplits,
+    StepFrame, evaluate_checkpoint, verify_direct_vs_bridged,
 };
 use play_probe::{Assertions, SeedRng};
 
@@ -222,4 +223,72 @@ fn worker_rejects_illegal_action_and_validates_abi_and_splits() {
             index: Some(1)
         })
     ));
+}
+
+#[test]
+fn checkpoint_evaluates_disjoint_eval_seeds_and_verifies_replays() {
+    let abi = AbiSpec::for_env::<BevyEnv<DoorLearnGame>>("closed_door", "1");
+    let splits = SeedSplits {
+        train_start: 0,
+        train_count: 100,
+        select_start: 100,
+        select_count: 20,
+        eval_start: 200,
+        eval_count: 5,
+    };
+    // Single linear layer biased toward DashRight (action 2) so we exercise
+    // deterministic action selection, terminal detection, and replay verification.
+    let ckpt = PolicyCheckpoint {
+        meta: CheckpointMeta {
+            abi: abi.clone(),
+            seed_splits: splits,
+            total_steps: 128,
+            backend: "tinygrad".to_owned(),
+        },
+        layers: vec![LinearLayer {
+            in_dim: 3,
+            out_dim: 4,
+            weights: vec![0.0; 12],
+            bias: vec![0.0, 0.5, 1.0, 0.0],
+        }],
+    };
+
+    let report = evaluate_checkpoint::<BevyEnv<DoorLearnGame>, _>(&abi, &ckpt, 16, |env, a| {
+        env.check(a);
+    })
+    .expect("evaluation and replay verification should succeed");
+    assert_eq!(report.seeds_evaluated, 5);
+    assert_eq!(report.replay_verified, 5);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn stdio_bridge_handles_spec_reset_step_and_close() {
+    use play_probe::learn::{BridgeResponse, serve_bridge};
+    use std::io::Cursor;
+
+    let abi = AbiSpec::for_env::<BevyEnv<DoorLearnGame>>("closed_door", "1");
+    let input = concat!(
+        "{\"cmd\":\"spec\"}\n",
+        "{\"cmd\":\"reset\",\"seed\":1}\n",
+        "{\"cmd\":\"step\",\"action_id\":2,\"next_seed\":2}\n",
+        "{\"cmd\":\"close\"}\n",
+    );
+    let mut output = Vec::new();
+    serve_bridge::<BevyEnv<DoorLearnGame>, _, _>(&abi, 16, Cursor::new(input), &mut output)
+        .expect("stdio bridge should succeed");
+
+    let responses: Vec<BridgeResponse> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 4);
+    assert!(matches!(responses[0], BridgeResponse::Spec { .. }));
+    assert!(matches!(responses[1], BridgeResponse::Frame { .. }));
+    assert!(matches!(
+        responses[2],
+        BridgeResponse::Frame { ref frame } if frame.terminal
+    ));
+    assert!(matches!(responses[3], BridgeResponse::Closed));
 }

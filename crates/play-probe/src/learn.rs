@@ -220,7 +220,7 @@ impl SeedSplits {
     }
 }
 
-/// Versioned metadata saved alongside a PufferLib checkpoint.
+/// Versioned metadata saved alongside a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointMeta {
     pub abi: AbiSpec,
@@ -229,12 +229,265 @@ pub struct CheckpointMeta {
     pub backend: String,
 }
 
+/// Portable MLP policy checkpoint exported by the tinygrad trainer and
+/// evaluated directly in Rust without Python or GPU dependencies.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyCheckpoint {
+    pub meta: CheckpointMeta,
+    /// Linear layers: each layer is `(out_dim, in_dim, weights_row_major, bias)`.
+    pub layers: Vec<LinearLayer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinearLayer {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub weights: Vec<f32>,
+    pub bias: Vec<f32>,
+}
+
+impl PolicyCheckpoint {
+    pub fn validate(&self, expected: &AbiSpec) -> Result<(), LearnError> {
+        expected.validate_checkpoint(&self.meta)?;
+        self.meta.seed_splits.validate()?;
+        if self.layers.is_empty() {
+            return Err(LearnError::IncompatibleCheckpoint(
+                "checkpoint has no layers".to_owned(),
+            ));
+        }
+        let mut prev_dim = expected.obs_dim;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if layer.in_dim != prev_dim {
+                return Err(LearnError::IncompatibleCheckpoint(format!(
+                    "layer {idx} in_dim {} != expected {prev_dim}",
+                    layer.in_dim
+                )));
+            }
+            if layer.weights.len() != layer.in_dim * layer.out_dim {
+                return Err(LearnError::IncompatibleCheckpoint(format!(
+                    "layer {idx} weights len {} != {}*{}",
+                    layer.weights.len(),
+                    layer.in_dim,
+                    layer.out_dim
+                )));
+            }
+            if layer.bias.len() != layer.out_dim {
+                return Err(LearnError::IncompatibleCheckpoint(format!(
+                    "layer {idx} bias len {} != {}",
+                    layer.bias.len(),
+                    layer.out_dim
+                )));
+            }
+            prev_dim = layer.out_dim;
+        }
+        if prev_dim != expected.action_count {
+            return Err(LearnError::IncompatibleCheckpoint(format!(
+                "output dim {prev_dim} != action_count {}",
+                expected.action_count
+            )));
+        }
+        Ok(())
+    }
+
+    /// Greedy masked action selection (`argmax` over legal actions).
+    pub fn select_action_id(&self, obs: &[f32], mask: &[u8]) -> Result<usize, LearnError> {
+        let mut cur = obs.to_vec();
+        let last = self.layers.len() - 1;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let mut next = vec![0.0_f32; layer.out_dim];
+            for (o, out_val) in next.iter_mut().enumerate() {
+                let row = &layer.weights[o * layer.in_dim..(o + 1) * layer.in_dim];
+                let mut sum = layer.bias[o];
+                for (&w, &x) in row.iter().zip(&cur) {
+                    sum += w * x;
+                }
+                *out_val = if idx < last { sum.tanh() } else { sum };
+            }
+            cur = next;
+        }
+        cur.iter()
+            .enumerate()
+            .filter(|&(i, _)| mask.get(i).copied() == Some(1))
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .ok_or(LearnError::NoLegalActions)
+    }
+}
+
+/// Request message for the line-delimited JSON stdio learning bridge.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum BridgeRequest {
+    Spec,
+    Reset { seed: u64 },
+    Step { action_id: usize, next_seed: u64 },
+    Close,
+}
+
+/// Response message for the line-delimited JSON stdio learning bridge.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BridgeResponse {
+    Spec { abi: AbiSpec },
+    Frame { frame: StepFrame },
+    Closed,
+    Error { message: String },
+}
+
+/// Serves a [`LearnEnv`] over line-delimited JSON (`reader` -> `writer`) so an
+/// external trainer (such as tinygrad) can step the environment on any device.
+#[cfg(feature = "cli")]
+pub fn serve_bridge<E: LearnEnv + 'static, R: std::io::BufRead, W: std::io::Write>(
+    abi: &AbiSpec,
+    max_steps_per_episode: usize,
+    mut reader: R,
+    mut writer: W,
+) -> std::io::Result<()>
+where
+    E::Action: PartialEq,
+{
+    let worker = EnvWorker::spawn::<E>(max_steps_per_episode);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (resp, should_close) = match serde_json::from_str::<BridgeRequest>(trimmed) {
+            Ok(BridgeRequest::Spec) => (BridgeResponse::Spec { abi: abi.clone() }, false),
+            Ok(BridgeRequest::Reset { seed }) => match worker.reset(seed) {
+                Ok(frame) => (BridgeResponse::Frame { frame }, false),
+                Err(err) => (
+                    BridgeResponse::Error {
+                        message: err.to_string(),
+                    },
+                    false,
+                ),
+            },
+            Ok(BridgeRequest::Step {
+                action_id,
+                next_seed,
+            }) => match worker.step(action_id, next_seed) {
+                Ok(frame) => (BridgeResponse::Frame { frame }, false),
+                Err(err) => (
+                    BridgeResponse::Error {
+                        message: err.to_string(),
+                    },
+                    false,
+                ),
+            },
+            Ok(BridgeRequest::Close) => (BridgeResponse::Closed, true),
+            Err(err) => (
+                BridgeResponse::Error {
+                    message: format!("invalid request: {err}"),
+                },
+                false,
+            ),
+        };
+        serde_json::to_writer(&mut writer, &resp)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        if should_close {
+            break;
+        }
+    }
+    worker.close();
+    Ok(())
+}
+
+/// Summary of evaluating a [`PolicyCheckpoint`] over disjoint evaluation seeds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub seeds_evaluated: usize,
+    pub mean_score: f64,
+    pub failed_episodes: usize,
+    pub replay_verified: usize,
+}
+
+/// Evaluates `checkpoint` once on every seed in `checkpoint.meta.seed_splits.eval_seeds()`,
+/// then replays each recorded action sequence via [`play_probe_core::replay_checked`]
+/// to verify identical state hashes and outcomes.
+pub fn evaluate_checkpoint<E, F>(
+    abi: &AbiSpec,
+    checkpoint: &PolicyCheckpoint,
+    max_steps_per_episode: usize,
+    mut check: F,
+) -> Result<EvalReport, LearnError>
+where
+    E: LearnEnv,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut play_probe_core::Assertions),
+{
+    checkpoint.validate(abi)?;
+    let mut obs = vec![0.0_f32; E::obs_dim()];
+    let mut mask = vec![0_u8; E::action_count()];
+    let mut seeds_evaluated = 0_usize;
+    let mut score_sum = 0.0_f64;
+    let mut failed_episodes = 0_usize;
+    let mut replay_verified = 0_usize;
+
+    for seed in checkpoint.meta.seed_splits.eval_seeds() {
+        let mut env = E::from_seed(seed);
+        let mut actions = Vec::new();
+        for _ in 0..max_steps_per_episode {
+            if env.is_terminal() {
+                break;
+            }
+            env.observe(&mut obs);
+            env.legal_mask(&mut mask);
+            let action_id = checkpoint.select_action_id(&obs, &mask)?;
+            let action = E::action_from_id(action_id).ok_or(LearnError::IllegalAction {
+                action_id,
+                action_count: E::action_count(),
+            })?;
+            env.step(&action);
+            actions.push(action);
+        }
+        let expected_hash = env.state_hash();
+        let replayed = play_probe_core::replay_checked::<E, _>(seed, &actions, &mut check);
+        if replayed.illegal_action_at_step.is_some() {
+            return Err(LearnError::DirectBridgeMismatch(format!(
+                "eval replay illegal action on seed {seed}"
+            )));
+        }
+        if !replayed.failed() && expected_hash != 0 && replayed.final_hash != expected_hash {
+            return Err(LearnError::DirectBridgeMismatch(format!(
+                "eval replay hash mismatch on seed {seed}: {:#018x} != {:#018x}",
+                replayed.final_hash, expected_hash
+            )));
+        }
+        if replayed.failed() {
+            failed_episodes += 1;
+        }
+        replay_verified += 1;
+        score_sum += env.score();
+        seeds_evaluated += 1;
+    }
+
+    let mean_score = if seeds_evaluated > 0 {
+        score_sum / seeds_evaluated as f64
+    } else {
+        0.0
+    };
+    Ok(EvalReport {
+        seeds_evaluated,
+        mean_score,
+        failed_episodes,
+        replay_verified,
+    })
+}
+
 /// One validated observation/reward/mask frame exchanged across the bridge.
 ///
 /// Follows PufferLib's auto-reset convention: when `terminal` is `true`,
 /// `reward` and `score` describe the finished episode while `observations` and
 /// `mask` already describe the freshly reset next episode.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepFrame {
     pub observations: Vec<f32>,
     pub mask: Vec<u8>,

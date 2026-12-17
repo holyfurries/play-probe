@@ -12,6 +12,7 @@
 !/crates/*/src/**/*.rs
 !/crates/*/tests/**/*.rs
 !/crates/*/examples/**/*.rs
+!/tools/*.py
 /.direnv/
 **/target/
 /result
