@@ -34,6 +34,42 @@ struct WrapperCli {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "dashboard")]
+    {
+        let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if raw_args.first().and_then(|s| s.to_str()) == Some("dashboard") {
+            let mut root = std::path::PathBuf::from("play-probe-out");
+            let mut port: u16 = 7878;
+            let mut i = 1;
+            while i < raw_args.len() {
+                match raw_args[i].to_str() {
+                    Some("--root") if i + 1 < raw_args.len() => {
+                        root = std::path::PathBuf::from(&raw_args[i + 1]);
+                        i += 2;
+                    }
+                    Some("--port") if i + 1 < raw_args.len() => {
+                        match raw_args[i + 1].to_str().and_then(|s| s.parse().ok()) {
+                            Some(p) => port = p,
+                            None => {
+                                eprintln!("runner error: invalid --port");
+                                return ExitCode::from(exit_code::RUNNER_ERROR as u8);
+                            }
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            return match play_probe::dashboard::serve(&root, port) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("dashboard error: {err}");
+                    ExitCode::from(exit_code::RUNNER_ERROR as u8)
+                }
+            };
+        }
+    }
+
     let cli = WrapperCli::parse();
     let mut cmd = Command::new("cargo");
     cmd.arg("run").arg("--quiet");

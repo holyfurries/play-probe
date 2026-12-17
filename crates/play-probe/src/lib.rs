@@ -24,5 +24,8 @@ pub mod bevy;
 #[cfg(feature = "cli")]
 pub mod cli;
 
+#[cfg(feature = "dashboard")]
+pub mod dashboard;
+
 #[cfg(feature = "jev")]
 pub use play_probe_jev as jev;
