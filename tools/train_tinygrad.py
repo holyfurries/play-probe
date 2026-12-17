@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from tinygrad import Tensor, TinyJit, nn
+from tinygrad import Context, Tensor, TinyJit, nn
 
 
 class MaskedActorCritic:
@@ -302,7 +302,7 @@ def main() -> int:
             flat_ret = returns.reshape(batch_size)
             flat_one_hot = np.eye(act_dim, dtype=np.float32)[flat_act]
 
-            with Tensor.train():
+            with Context(TRAINING=1):
                 for _ in range(args.epochs):
                     perm = rng.permutation(batch_size)
                     for start in range(0, batch_size, mb_size):
