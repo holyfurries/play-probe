@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Optional tinygrad (master branch) masked-action PPO trainer for play-probe.
+"""@TinyJit batched masked-action PPO trainer for play-probe (tinygrad master).
 
-Drives any game-owned probe executable that implements `serve-learn` over
-line-delimited JSON stdio, works on any tinygrad backend (CPU, CUDA, ROCm,
-Metal), and exports a portable `PolicyCheckpoint` JSON file that Rust can
-evaluate directly without Python.
+Drives any game-owned probe executable serving `serve_binary_bridge` over a
+zero-JSON little-endian binary protocol across N parallel EnvWorkers.
+Both batched rollout inference and minibatch PPO updates run inside @TinyJit
+with fixed shapes (never unjitted), on any tinygrad backend (CPU, CUDA, ROCm,
+Metal), and export a portable `PolicyCheckpoint` JSON for pure-Rust evaluation.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
-from tinygrad import Tensor, nn
+import numpy as np
+from tinygrad import Tensor, TinyJit, nn
 
 
 class MaskedActorCritic:
@@ -48,61 +50,131 @@ class MaskedActorCritic:
         return layers
 
 
-class BridgeClient:
+class VecBinaryClient:
+    """Zero-JSON binary client for `play_probe::learn::serve_binary_bridge`."""
+
     def __init__(self, cmd: list[str]) -> None:
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
+        )
+        assert self.proc.stdout is not None
+        header = self._read_exact(16)
+        self.abi_version, self.num_envs, self.obs_dim, self.action_count = struct.unpack(
+            "<IIII", header
+        )
+        self._obs_bytes = self.num_envs * self.obs_dim * 4
+        self._mask_bytes = self.num_envs * self.action_count
+        self._rew_bytes = self.num_envs * 4
+        self._score_bytes = self.num_envs * 4
+        self._term_bytes = self.num_envs
+        self._frame_bytes = (
+            self._obs_bytes
+            + self._mask_bytes
+            + self._rew_bytes
+            + self._score_bytes
+            + self._term_bytes
         )
 
-    def _rpc(self, payload: dict) -> dict:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps(payload) + "\n")
+    def _read_exact(self, n: int) -> bytes:
+        assert self.proc.stdout is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.proc.stdout.read(n - len(buf))
+            if not chunk:
+                raise RuntimeError("binary bridge closed stdout unexpectedly")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_batch(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        status = self._read_exact(1)[0]
+        if status != 0:
+            err_len = struct.unpack("<I", self._read_exact(4))[0]
+            msg = self._read_exact(err_len).decode("utf-8", errors="replace")
+            raise RuntimeError(f"binary bridge error: {msg}")
+        raw = self._read_exact(self._frame_bytes)
+        mv = memoryview(raw)
+        off = 0
+        obs = np.frombuffer(mv[off : off + self._obs_bytes], dtype=np.float32).reshape(
+            self.num_envs, self.obs_dim
+        )
+        off += self._obs_bytes
+        masks = np.frombuffer(mv[off : off + self._mask_bytes], dtype=np.uint8).reshape(
+            self.num_envs, self.action_count
+        )
+        off += self._mask_bytes
+        rewards = np.frombuffer(mv[off : off + self._rew_bytes], dtype=np.float32)
+        off += self._rew_bytes
+        scores = np.frombuffer(mv[off : off + self._score_bytes], dtype=np.float32)
+        off += self._score_bytes
+        terminals = np.frombuffer(mv[off : off + self._term_bytes], dtype=np.uint8)
+        return obs.copy(), masks.copy(), rewards.copy(), scores.copy(), terminals.copy()
+
+    def reset_all(self, seeds: np.ndarray):
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(b"\x00" + seeds.astype("<u8", copy=False).tobytes())
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            raise RuntimeError("bridge process closed stdout unexpectedly")
-        resp = json.loads(line)
-        if resp.get("status") == "error":
-            raise RuntimeError(f"bridge error: {resp.get('message')}")
-        return resp
+        return self._read_batch()
 
-    def spec(self) -> dict:
-        return self._rpc({"cmd": "spec"})["abi"]
-
-    def reset(self, seed: int) -> dict:
-        return self._rpc({"cmd": "reset", "seed": seed})["frame"]
-
-    def step(self, action_id: int, next_seed: int) -> dict:
-        return self._rpc(
-            {"cmd": "step", "action_id": action_id, "next_seed": next_seed}
-        )["frame"]
+    def step_batch(self, actions: np.ndarray, next_seeds: np.ndarray):
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(
+            b"\x01"
+            + actions.astype("<u4", copy=False).tobytes()
+            + next_seeds.astype("<u8", copy=False).tobytes()
+        )
+        self.proc.stdin.flush()
+        return self._read_batch()
 
     def close(self) -> None:
-        try:
-            self._rpc({"cmd": "close"})
-        finally:
-            self.proc.wait(timeout=5)
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.write(b"\x02")
+                self.proc.stdin.flush()
+            except OSError:
+                pass
+        self.proc.wait(timeout=5)
 
 
-def masked_softmax(logits: list[float], mask: list[int]) -> list[float]:
-    legal = [logits[i] for i, m in enumerate(mask) if m == 1]
-    max_v = max(legal)
-    exps = [math.exp(logits[i] - max_v) if m == 1 else 0.0 for i, m in enumerate(mask)]
-    total = sum(exps)
-    return [e / total for e in exps]
+def compute_gae(
+    rewards: np.ndarray,
+    values: np.ndarray,
+    terminals: np.ndarray,
+    last_values: np.ndarray,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    t_steps, n_envs = rewards.shape
+    advantages = np.zeros((t_steps, n_envs), dtype=np.float32)
+    last_gae = np.zeros(n_envs, dtype=np.float32)
+    for t in reversed(range(t_steps)):
+        next_non_terminal = 1.0 - terminals[t].astype(np.float32)
+        next_val = last_values if t == t_steps - 1 else values[t + 1]
+        delta = rewards[t] + gamma * next_val * next_non_terminal - values[t]
+        last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
+        advantages[t] = last_gae
+    returns = advantages + values
+    return advantages, returns
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train a play-probe policy with tinygrad PPO")
+    parser = argparse.ArgumentParser(description="Train a play-probe policy with @TinyJit PPO")
     parser.add_argument("--out", type=Path, required=True, help="Output checkpoint JSON path")
-    parser.add_argument("--budget-steps", type=int, default=2048)
-    parser.add_argument("--rollout-steps", type=int, default=128)
+    parser.add_argument("--game-name", type=str, required=True)
+    parser.add_argument("--adapter-version", type=str, default="1")
+    parser.add_argument("--budget-steps", type=int, default=65536)
+    parser.add_argument("--rollout-steps", type=int, default=64)
+    parser.add_argument("--minibatch-size", type=int, default=256)
+    parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--clip-coef", type=float, default=0.2)
+    parser.add_argument("--ent-coef", type=float, default=0.01)
+    parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--train-start", type=int, default=0)
     parser.add_argument("--train-count", type=int, default=1000)
     parser.add_argument("--select-start", type=int, default=1000)
@@ -118,85 +190,141 @@ def main() -> int:
     if not cmd:
         parser.error("provide the probe executable command after --")
 
-    client = BridgeClient(cmd)
+    client = VecBinaryClient(cmd)
     try:
-        abi = client.spec()
-        model = MaskedActorCritic(abi["obs_dim"], args.hidden_dim, abi["action_count"])
+        n_envs = client.num_envs
+        obs_dim = client.obs_dim
+        act_dim = client.action_count
+        t_steps = args.rollout_steps
+        batch_size = t_steps * n_envs
+        mb_size = min(args.minibatch_size, batch_size)
+        assert batch_size % mb_size == 0, "rollout_steps * num_envs must be divisible by minibatch_size"
+
+        model = MaskedActorCritic(obs_dim, args.hidden_dim, act_dim)
         opt = nn.optim.Adam(nn.state.get_parameters(model), lr=args.lr)
+        rng = np.random.default_rng(args.train_start)
 
-        seed_idx = 0
-        frame = client.reset(args.train_start)
+        @TinyJit
+        def infer_step(obs_t: Tensor, mask_t: Tensor, gumbel_t: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+            logits, values = model.forward(obs_t)
+            masked_logits = logits + (mask_t - 1.0) * 1e9
+            log_probs = masked_logits.log_softmax(axis=-1)
+            # Gumbel-max sampling inside the JITted graph (no Python loop).
+            actions = (masked_logits + gumbel_t).argmax(axis=-1)
+            one_hot = (actions.reshape(-1, 1) == Tensor.arange(act_dim).reshape(1, -1)).cast(logits.dtype)
+            chosen_logp = (log_probs * one_hot).sum(axis=-1)
+            return actions.realize(), chosen_logp.realize(), values.realize()
+
+        @TinyJit
+        def value_step(obs_t: Tensor) -> Tensor:
+            _, values = model.forward(obs_t)
+            return values.realize()
+
+        @TinyJit
+        def ppo_update(
+            obs_b: Tensor,
+            act_one_hot: Tensor,
+            mask_b: Tensor,
+            old_logp_b: Tensor,
+            adv_b: Tensor,
+            ret_b: Tensor,
+        ) -> Tensor:
+            logits, values = model.forward(obs_b)
+            masked_logits = logits + (mask_b - 1.0) * 1e9
+            log_probs = masked_logits.log_softmax(axis=-1)
+            probs = log_probs.exp()
+            entropy = -(probs * log_probs).sum(axis=-1).mean()
+            new_logp = (log_probs * act_one_hot).sum(axis=-1)
+            ratio = (new_logp - old_logp_b).exp()
+            surr1 = ratio * adv_b
+            surr2 = ratio.clip(1.0 - args.clip_coef, 1.0 + args.clip_coef) * adv_b
+            policy_loss = -surr1.minimum(surr2).mean()
+            value_loss = ((values - ret_b) ** 2).mean()
+            loss = policy_loss + args.vf_coef * value_loss - args.ent_coef * entropy
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            return loss.realize()
+
+        seed_cursor = 0
+        init_seeds = np.array(
+            [args.train_start + ((seed_cursor + i) % max(args.train_count, 1)) for i in range(n_envs)],
+            dtype=np.uint64,
+        )
+        seed_cursor += n_envs
+        obs, masks, _, _, _ = client.reset_all(init_seeds)
+
+        obs_buf = np.zeros((t_steps, n_envs, obs_dim), dtype=np.float32)
+        mask_buf = np.zeros((t_steps, n_envs, act_dim), dtype=np.float32)
+        act_buf = np.zeros((t_steps, n_envs), dtype=np.int32)
+        logp_buf = np.zeros((t_steps, n_envs), dtype=np.float32)
+        rew_buf = np.zeros((t_steps, n_envs), dtype=np.float32)
+        term_buf = np.zeros((t_steps, n_envs), dtype=np.uint8)
+        val_buf = np.zeros((t_steps, n_envs), dtype=np.float32)
+
         total_steps = 0
-
-        with Tensor.train():
-            while total_steps < args.budget_steps:
-                obs_buf, act_buf, rew_buf, done_buf, mask_buf, old_logp_buf = (
-                    [],
-                    [],
-                    [],
-                    [],
-                    [],
-                    [],
+        while total_steps < args.budget_steps:
+            for t in range(t_steps):
+                obs_buf[t] = obs
+                mask_f = masks.astype(np.float32)
+                mask_buf[t] = mask_f
+                u = rng.uniform(1e-6, 1.0 - 1e-6, size=(n_envs, act_dim)).astype(np.float32)
+                gumbel = -np.log(-np.log(u))
+                act_t, logp_t, val_t = infer_step(
+                    Tensor(obs), Tensor(mask_f), Tensor(gumbel)
                 )
-                for _ in range(min(args.rollout_steps, args.budget_steps - total_steps)):
-                    obs_t = Tensor([frame["observations"]])
-                    logits_t, _ = model.forward(obs_t)
-                    logits = logits_t.numpy()[0].tolist()
-                    probs = masked_softmax(logits, frame["mask"])
-                    # Deterministic-friendly sampling via highest-prob fallback
-                    action_id = max(range(len(probs)), key=lambda i: probs[i])
-                    old_logp = math.log(max(probs[action_id], 1e-8))
+                actions_np = act_t.numpy().astype(np.uint32)
+                act_buf[t] = actions_np
+                logp_buf[t] = logp_t.numpy()
+                val_buf[t] = val_t.numpy()
 
-                    seed_idx = (seed_idx + 1) % max(args.train_count, 1)
-                    next_seed = args.train_start + seed_idx
-                    next_frame = client.step(action_id, next_seed)
-
-                    obs_buf.append(frame["observations"])
-                    act_buf.append(action_id)
-                    rew_buf.append(next_frame["reward"])
-                    done_buf.append(1.0 if next_frame["terminal"] else 0.0)
-                    mask_buf.append(frame["mask"])
-                    old_logp_buf.append(old_logp)
-                    frame = next_frame
-                    total_steps += 1
-
-                # Discounted returns
-                returns = [0.0] * len(rew_buf)
-                running = 0.0
-                for t in reversed(range(len(rew_buf))):
-                    running = rew_buf[t] + 0.99 * running * (1.0 - done_buf[t])
-                    returns[t] = running
-
-                obs_tensor = Tensor(obs_buf)
-                ret_tensor = Tensor(returns)
-                mask_tensor = Tensor(mask_buf)
-                old_logp_tensor = Tensor(old_logp_buf)
-
-                logits_t, values_t = model.forward(obs_tensor)
-                masked_logits = logits_t + (mask_tensor - 1.0) * 1e9
-                log_probs = masked_logits.log_softmax(axis=-1)
-                idx_one_hot = Tensor(
-                    [
-                        [1.0 if j == a else 0.0 for j in range(abi["action_count"])]
-                        for a in act_buf
-                    ]
+                next_seeds = np.array(
+                    [args.train_start + ((seed_cursor + i) % max(args.train_count, 1)) for i in range(n_envs)],
+                    dtype=np.uint64,
                 )
-                chosen_logp = (log_probs * idx_one_hot).sum(axis=-1)
-                adv = (ret_tensor - values_t.detach())
-                ratio = (chosen_logp - old_logp_tensor).exp()
-                surr1 = ratio * adv
-                surr2 = ratio.clip(0.8, 1.2) * adv
-                policy_loss = -surr1.minimum(surr2).mean()
-                value_loss = ((values_t - ret_tensor) ** 2).mean()
-                loss = policy_loss + 0.5 * value_loss
+                seed_cursor += n_envs
+                obs, masks, rewards, _, terminals = client.step_batch(actions_np, next_seeds)
+                rew_buf[t] = rewards
+                term_buf[t] = terminals
+                total_steps += n_envs
 
-                opt.zero_grad()
-                loss.backward()
-                opt.step()
+            last_values = value_step(Tensor(obs)).numpy()
+            advantages, returns = compute_gae(
+                rew_buf, val_buf, term_buf, last_values, args.gamma, args.gae_lambda
+            )
+
+            flat_obs = obs_buf.reshape(batch_size, obs_dim)
+            flat_mask = mask_buf.reshape(batch_size, act_dim)
+            flat_act = act_buf.reshape(batch_size)
+            flat_logp = logp_buf.reshape(batch_size)
+            flat_adv = advantages.reshape(batch_size)
+            flat_adv = (flat_adv - flat_adv.mean()) / (flat_adv.std() + 1e-8)
+            flat_ret = returns.reshape(batch_size)
+            flat_one_hot = np.eye(act_dim, dtype=np.float32)[flat_act]
+
+            with Tensor.train():
+                for _ in range(args.epochs):
+                    perm = rng.permutation(batch_size)
+                    for start in range(0, batch_size, mb_size):
+                        idx = perm[start : start + mb_size]
+                        ppo_update(
+                            Tensor(flat_obs[idx]),
+                            Tensor(flat_one_hot[idx]),
+                            Tensor(flat_mask[idx]),
+                            Tensor(flat_logp[idx]),
+                            Tensor(flat_adv[idx]),
+                            Tensor(flat_ret[idx]),
+                        )
 
         checkpoint = {
             "meta": {
-                "abi": abi,
+                "abi": {
+                    "abi_version": client.abi_version,
+                    "game_name": args.game_name,
+                    "adapter_version": args.adapter_version,
+                    "obs_dim": obs_dim,
+                    "action_count": act_dim,
+                },
                 "seed_splits": {
                     "train_start": args.train_start,
                     "train_count": args.train_count,
@@ -212,7 +340,7 @@ def main() -> int:
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(checkpoint, indent=2))
-        print(f"Saved tinygrad checkpoint ({total_steps} steps) to {args.out}")
+        print(f"Saved @TinyJit PPO checkpoint ({total_steps} steps, {n_envs} envs) to {args.out}")
     finally:
         client.close()
     return 0

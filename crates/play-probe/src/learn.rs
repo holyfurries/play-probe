@@ -680,6 +680,226 @@ impl Drop for EnvWorker {
     }
 }
 
+/// Contiguous batched output from [`VecEnv`], laid out for zero-copy ingestion
+/// into NumPy / tinygrad tensors (`[num_envs, obs_dim]`, `[num_envs, action_count]`).
+#[derive(Clone, Debug)]
+pub struct BatchFrame {
+    pub num_envs: usize,
+    pub obs_dim: usize,
+    pub action_count: usize,
+    pub observations: Vec<f32>,
+    pub masks: Vec<u8>,
+    pub rewards: Vec<f32>,
+    pub scores: Vec<f32>,
+    pub terminals: Vec<u8>,
+}
+
+/// Vectorized pool of `num_envs` thread-owning [`EnvWorker`]s that step in parallel.
+pub struct VecEnv {
+    workers: Vec<EnvWorker>,
+    obs_dim: usize,
+    action_count: usize,
+}
+
+impl VecEnv {
+    pub fn spawn<E: LearnEnv + 'static>(num_envs: usize, max_steps_per_episode: usize) -> Self
+    where
+        E::Action: PartialEq,
+    {
+        assert!(num_envs > 0, "num_envs must be positive");
+        let workers = (0..num_envs)
+            .map(|_| EnvWorker::spawn::<E>(max_steps_per_episode))
+            .collect();
+        Self {
+            workers,
+            obs_dim: E::obs_dim(),
+            action_count: E::action_count(),
+        }
+    }
+
+    pub fn num_envs(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn reset_all(&self, seeds: &[u64]) -> Result<BatchFrame, LearnError> {
+        if seeds.len() != self.workers.len() {
+            return Err(LearnError::ShapeMismatch {
+                field: "seeds",
+                expected: self.workers.len(),
+                actual: seeds.len(),
+            });
+        }
+        for (w, &seed) in self.workers.iter().zip(seeds) {
+            w.requests
+                .send(WorkerRequest::Reset { seed })
+                .map_err(|_| LearnError::WorkerClosed)?;
+        }
+        self.collect_batch()
+    }
+
+    pub fn step_batch(
+        &self,
+        action_ids: &[u32],
+        next_seeds: &[u64],
+    ) -> Result<BatchFrame, LearnError> {
+        let n = self.workers.len();
+        if action_ids.len() != n {
+            return Err(LearnError::ShapeMismatch {
+                field: "action_ids",
+                expected: n,
+                actual: action_ids.len(),
+            });
+        }
+        if next_seeds.len() != n {
+            return Err(LearnError::ShapeMismatch {
+                field: "next_seeds",
+                expected: n,
+                actual: next_seeds.len(),
+            });
+        }
+        for ((w, &action_id), &next_seed) in self.workers.iter().zip(action_ids).zip(next_seeds) {
+            w.requests
+                .send(WorkerRequest::Step {
+                    action_id: action_id as usize,
+                    next_seed,
+                })
+                .map_err(|_| LearnError::WorkerClosed)?;
+        }
+        self.collect_batch()
+    }
+
+    fn collect_batch(&self) -> Result<BatchFrame, LearnError> {
+        let n = self.workers.len();
+        let mut observations = Vec::with_capacity(n * self.obs_dim);
+        let mut masks = Vec::with_capacity(n * self.action_count);
+        let mut rewards = Vec::with_capacity(n);
+        let mut scores = Vec::with_capacity(n);
+        let mut terminals = Vec::with_capacity(n);
+
+        for w in &self.workers {
+            let frame = w.responses.recv().map_err(|_| LearnError::WorkerClosed)??;
+            observations.extend_from_slice(&frame.observations);
+            masks.extend_from_slice(&frame.mask);
+            rewards.push(frame.reward);
+            scores.push(frame.score);
+            terminals.push(u8::from(frame.terminal));
+        }
+
+        Ok(BatchFrame {
+            num_envs: n,
+            obs_dim: self.obs_dim,
+            action_count: self.action_count,
+            observations,
+            masks,
+            rewards,
+            scores,
+            terminals,
+        })
+    }
+
+    pub fn close(self) {
+        for w in self.workers {
+            w.close();
+        }
+    }
+}
+
+/// Serves a [`VecEnv`] over a zero-JSON little-endian binary protocol:
+/// - Initial handshake writes `[u32 abi_version, u32 num_envs, u32 obs_dim, u32 action_count]`.
+/// - Client sends 1-byte opcode:
+///   - `0` (Reset): `[u64; num_envs]` seeds -> server writes `BatchFrame` bytes.
+///   - `1` (Step): `[u32; num_envs]` action_ids + `[u64; num_envs]` next_seeds -> server writes `BatchFrame` bytes.
+///   - `2` (Close): server closes cleanly.
+/// - `BatchFrame` bytes: `[u8 status (0=ok)]` + `observations (f32 * N * obs_dim)`
+///   + `masks (u8 * N * action_count)` + `rewards (f32 * N)` + `scores (f32 * N)`
+///   + `terminals (u8 * N)`.
+pub fn serve_binary_bridge<E: LearnEnv + 'static, R: std::io::Read, W: std::io::Write>(
+    num_envs: usize,
+    max_steps_per_episode: usize,
+    mut reader: R,
+    mut writer: W,
+) -> std::io::Result<()>
+where
+    E::Action: PartialEq,
+{
+    let vec_env = VecEnv::spawn::<E>(num_envs, max_steps_per_episode);
+    for v in [
+        LEARN_ABI_VERSION,
+        num_envs as u32,
+        E::obs_dim() as u32,
+        E::action_count() as u32,
+    ] {
+        writer.write_all(&v.to_le_bytes())?;
+    }
+    writer.flush()?;
+
+    let mut seeds = vec![0_u64; num_envs];
+    let mut actions = vec![0_u32; num_envs];
+    let mut seed_bytes = vec![0_u8; num_envs * 8];
+    let mut action_bytes = vec![0_u8; num_envs * 4];
+    let mut op = [0_u8; 1];
+
+    while reader.read_exact(&mut op).is_ok() {
+        let batch = match op[0] {
+            0 => {
+                reader.read_exact(&mut seed_bytes)?;
+                for (dst, &chunk) in seeds.iter_mut().zip(seed_bytes.as_chunks::<8>().0) {
+                    *dst = u64::from_le_bytes(chunk);
+                }
+                vec_env.reset_all(&seeds)
+            }
+            1 => {
+                reader.read_exact(&mut action_bytes)?;
+                reader.read_exact(&mut seed_bytes)?;
+                for (dst, &chunk) in actions.iter_mut().zip(action_bytes.as_chunks::<4>().0) {
+                    *dst = u32::from_le_bytes(chunk);
+                }
+                for (dst, &chunk) in seeds.iter_mut().zip(seed_bytes.as_chunks::<8>().0) {
+                    *dst = u64::from_le_bytes(chunk);
+                }
+                vec_env.step_batch(&actions, &seeds)
+            }
+            2 => break,
+            other => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown binary bridge opcode {other}"),
+                ));
+            }
+        };
+
+        match batch {
+            Ok(frame) => {
+                writer.write_all(&[0_u8])?;
+                for &v in &frame.observations {
+                    writer.write_all(&v.to_le_bytes())?;
+                }
+                writer.write_all(&frame.masks)?;
+                for &v in &frame.rewards {
+                    writer.write_all(&v.to_le_bytes())?;
+                }
+                for &v in &frame.scores {
+                    writer.write_all(&v.to_le_bytes())?;
+                }
+                writer.write_all(&frame.terminals)?;
+                writer.flush()?;
+            }
+            Err(err) => {
+                writer.write_all(&[1_u8])?;
+                let msg = err.to_string();
+                let len = msg.len() as u32;
+                writer.write_all(&len.to_le_bytes())?;
+                writer.write_all(msg.as_bytes())?;
+                writer.flush()?;
+                break;
+            }
+        }
+    }
+
+    vec_env.close();
+    Ok(())
+}
+
 fn build_frame<E: LearnEnv>(env: &E, reward: f32, score: f32, terminal: bool) -> StepFrame
 where
     E::Action: PartialEq,

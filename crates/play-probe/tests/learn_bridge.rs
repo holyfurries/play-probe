@@ -292,3 +292,54 @@ fn stdio_bridge_handles_spec_reset_step_and_close() {
     ));
     assert!(matches!(responses[3], BridgeResponse::Closed));
 }
+
+#[test]
+fn vec_env_and_binary_bridge_step_in_parallel() {
+    use play_probe::learn::{LEARN_ABI_VERSION, VecEnv, serve_binary_bridge};
+    use std::io::Cursor;
+
+    // Direct VecEnv test across 4 parallel Bevy workers.
+    let vec_env = VecEnv::spawn::<BevyEnv<DoorLearnGame>>(4, 16);
+    let init = vec_env.reset_all(&[1, 1, 1, 1]).unwrap();
+    assert_eq!(init.observations.len(), 4 * 3);
+    assert_eq!(init.masks.len(), 4 * 4);
+    let stepped = vec_env
+        .step_batch(&[2, 2, 2, 2], &[10, 11, 12, 13])
+        .unwrap();
+    assert_eq!(stepped.terminals, vec![1, 1, 1, 1]);
+    vec_env.close();
+
+    // Binary protocol test (2 envs): Reset(0) + Step(1) + Close(2).
+    let mut req = Vec::new();
+    req.push(0_u8);
+    for s in [1_u64, 1_u64] {
+        req.extend_from_slice(&s.to_le_bytes());
+    }
+    req.push(1_u8);
+    for a in [2_u32, 2_u32] {
+        req.extend_from_slice(&a.to_le_bytes());
+    }
+    for s in [20_u64, 21_u64] {
+        req.extend_from_slice(&s.to_le_bytes());
+    }
+    req.push(2_u8);
+
+    let mut out = Vec::new();
+    serve_binary_bridge::<BevyEnv<DoorLearnGame>, _, _>(2, 16, Cursor::new(req), &mut out)
+        .expect("binary bridge should succeed");
+
+    // 16-byte header + 2 frames * (1 status + 2*3*4 obs + 2*4 mask + 2*4 rew + 2*4 score + 2 term)
+    let frame_size = 1 + (2 * 3 * 4) + (2 * 4) + (2 * 4) + (2 * 4) + 2;
+    assert_eq!(out.len(), 16 + 2 * frame_size);
+    let abi_ver = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let num_envs = u32::from_le_bytes(out[4..8].try_into().unwrap());
+    let obs_dim = u32::from_le_bytes(out[8..12].try_into().unwrap());
+    let act_cnt = u32::from_le_bytes(out[12..16].try_into().unwrap());
+    assert_eq!(
+        (abi_ver, num_envs, obs_dim, act_cnt),
+        (LEARN_ABI_VERSION, 2, 3, 4)
+    );
+    // Both status bytes must be 0 (ok).
+    assert_eq!(out[16], 0);
+    assert_eq!(out[16 + frame_size], 0);
+}
