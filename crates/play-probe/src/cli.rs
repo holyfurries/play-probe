@@ -111,6 +111,8 @@ pub struct Summary {
     #[serde(default)]
     pub action_counts: Vec<(String, usize)>,
     #[serde(default)]
+    pub action_seed_counts: BTreeMap<String, usize>,
+    #[serde(default)]
     pub episodes: Vec<EpisodeSummary>,
     pub findings: Vec<FindingSummary>,
 }
@@ -341,11 +343,17 @@ where
         .collect();
 
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut action_seed_counts: BTreeMap<String, usize> = BTreeMap::new();
     for ep in &report.episodes {
+        let mut seen_in_ep = std::collections::BTreeSet::new();
         for act in &ep.trace.actions {
             let label = format!("{act:?}");
             let key = label.split('(').next().unwrap_or(&label).to_owned();
-            *counts.entry(key).or_default() += 1;
+            *counts.entry(key.clone()).or_default() += 1;
+            seen_in_ep.insert(key);
+        }
+        for key in seen_in_ep {
+            *action_seed_counts.entry(key).or_default() += 1;
         }
     }
     let mut action_counts: Vec<(String, usize)> = counts.into_iter().collect();
@@ -379,6 +387,7 @@ where
         score_max: report.score_max,
         properties,
         action_counts,
+        action_seed_counts,
         episodes,
         findings: findings.clone(),
     };

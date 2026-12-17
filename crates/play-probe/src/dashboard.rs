@@ -223,11 +223,22 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>) -> Response {
             } else {
                 "0.0%".to_owned()
             };
+            let seeds_hit = summary.action_seed_counts.get(name).copied().unwrap_or(0);
+            let seed_pct = if summary.episodes_run > 0 {
+                format!(
+                    "{seeds_hit}/{} ({:.1}%)",
+                    summary.episodes_run,
+                    (seeds_hit as f64) * 100.0 / (summary.episodes_run as f64)
+                )
+            } else {
+                "0/0 (0.0%)".to_owned()
+            };
             html! {
                 <tr>
                     <td><code>{name}</code></td>
                     <td>{*count}</td>
                     <td>{pct}</td>
+                    <td>{seed_pct}</td>
                 </tr>
             }
         })
@@ -394,7 +405,8 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>) -> Response {
                             <tr>
                                 <th>"Action"</th>
                                 <th>"Count"</th>
-                                <th>"Share"</th>
+                                <th>"Action Share"</th>
+                                <th>"Seed Share"</th>
                             </tr>
                         </thead>
                         <tbody>{action_rows}</tbody>
