@@ -293,6 +293,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>) -> Response {
         .take(32)
         .map(|ep| {
             let outcome = format!("{:?}", ep.outcome);
+            let reason = ep.reason.as_deref().unwrap_or("—").to_owned();
             let score = format!("{:.2}", ep.score);
             let reached = if ep.reached.is_empty() {
                 "—".to_owned()
@@ -303,6 +304,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>) -> Response {
                 <tr>
                     <td>{ep.seed}</td>
                     <td><code>{outcome}</code></td>
+                    <td><code>{reason}</code></td>
                     <td>{ep.steps}</td>
                     <td>{score}</td>
                     <td><code>{reached}</code></td>
@@ -419,6 +421,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>) -> Response {
                             <tr>
                                 <th>"Seed"</th>
                                 <th>"Outcome"</th>
+                                <th>"Reason"</th>
                                 <th>"Steps"</th>
                                 <th>"Score"</th>
                                 <th>"Reached"</th>

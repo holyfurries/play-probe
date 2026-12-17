@@ -82,6 +82,8 @@ pub struct PropertySummary {
 pub struct EpisodeSummary {
     pub seed: u64,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub steps: usize,
     pub score: f64,
     pub reached: Vec<String>,
@@ -488,6 +490,7 @@ where
         .map(|ep| EpisodeSummary {
             seed: ep.trace.seed,
             outcome: ep.outcome,
+            reason: ep.reason.clone(),
             steps: ep.trace.steps,
             score: ep.trace.terminal_score,
             reached: ep.reached.clone(),
