@@ -355,15 +355,23 @@ def main() -> int:
         rng = np.random.default_rng(args.train_start)
 
         @TinyJit
-        def infer_step(obs_t: Tensor, mask_t: Tensor, gumbel_t: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        def infer_step(
+            packed_t: Tensor,
+        ) -> Tensor:
+            obs_t = packed_t[:, :obs_dim]
+            mask_t = packed_t[:, obs_dim : obs_dim + act_dim]
+            gumbel_t = packed_t[:, obs_dim + act_dim :]
             logits, values = model.forward(obs_t)
             masked_logits = logits + (mask_t - 1.0) * 1e9
             log_probs = masked_logits.log_softmax(axis=-1)
-            # Gumbel-max sampling inside the JITted graph (no Python loop).
             actions = (masked_logits + gumbel_t).argmax(axis=-1)
-            one_hot = (actions.reshape(-1, 1) == Tensor.arange(act_dim).reshape(1, -1)).cast(logits.dtype)
+            one_hot = (actions.reshape(-1, 1) == Tensor.arange(act_dim).reshape(1, -1)).cast(
+                logits.dtype
+            )
             chosen_logp = (log_probs * one_hot).sum(axis=-1)
-            return actions.realize(), chosen_logp.realize(), values.realize()
+            return Tensor.stack(
+                actions.cast(dtypes.float32), chosen_logp, values, dim=1
+            ).contiguous().realize()
 
         @TinyJit
         def gae_step(
@@ -375,17 +383,20 @@ def main() -> int:
             )
             flat_adv = adv.reshape(batch_size)
             norm_adv = (flat_adv - flat_adv.mean()) / (flat_adv.std() + 1e-8)
-            return norm_adv.realize(), ret.reshape(batch_size).realize()
+            return norm_adv.contiguous().realize(), ret.reshape(batch_size).contiguous().realize()
 
         @TinyJit
-        def ppo_update(
-            obs_b: Tensor,
-            act_one_hot: Tensor,
-            mask_b: Tensor,
-            old_logp_b: Tensor,
-            adv_b: Tensor,
-            ret_b: Tensor,
-        ) -> Tensor:
+        def ppo_update(mb_packed: Tensor) -> Tensor:
+            c0 = obs_dim
+            c1 = c0 + act_dim
+            c2 = c1 + act_dim
+            obs_b = mb_packed[:, :c0]
+            act_one_hot = mb_packed[:, c0:c1]
+            mask_b = mb_packed[:, c1:c2]
+            old_logp_b = mb_packed[:, c2]
+            adv_b = mb_packed[:, c2 + 1]
+            ret_b = mb_packed[:, c2 + 2]
+
             logits, values = model.forward(obs_b)
             masked_logits = logits + (mask_b - 1.0) * 1e9
             log_probs = masked_logits.log_softmax(axis=-1)
@@ -419,59 +430,97 @@ def main() -> int:
         term_buf = np.zeros((t_steps, n_envs), dtype=np.uint8)
         val_buf = np.zeros((t_steps, n_envs), dtype=np.float32)
 
+        # Persistent pre-realized GPU buffers so @TinyJit never invokes the
+        # scheduler to realize fresh `Tensor(numpy_array)` copies in the hot loop.
+        def _h2d(tensor: Tensor, arr: np.ndarray) -> None:
+            buf = tensor.uop.buffer
+            buf.allocator._copyin(buf._buf, memoryview(arr).cast("B"))
+
+        def _d2h(tensor: Tensor, arr: np.ndarray) -> None:
+            buf = tensor.uop.buffer
+            buf.allocator._copyout(memoryview(arr).cast("B"), buf._buf)
+
+        in_cols = obs_dim + 2 * act_dim
+        mb_cols = obs_dim + 2 * act_dim + 3
+        packed_in = np.zeros((n_envs, in_cols), dtype=np.float32)
+        out_np = np.zeros((n_envs, 3), dtype=np.float32)
+        mb_packed_np = np.zeros((mb_size, mb_cols), dtype=np.float32)
+        gpu_in = Tensor.zeros(n_envs, in_cols, dtype=dtypes.float32).realize()
+        gpu_mb = Tensor.zeros(mb_size, mb_cols, dtype=dtypes.float32).realize()
+        gpu_rew = Tensor.zeros(t_steps, n_envs, dtype=dtypes.float32).realize()
+        gpu_val = Tensor.zeros(t_steps, n_envs, dtype=dtypes.float32).realize()
+        gpu_term = Tensor.zeros(t_steps, n_envs, dtype=dtypes.float32).realize()
+        gpu_last_obs = Tensor.zeros(n_envs, obs_dim, dtype=dtypes.float32).realize()
+        flat_adv = np.zeros(batch_size, dtype=np.float32)
+        flat_ret = np.zeros(batch_size, dtype=np.float32)
+
         total_steps = 0
+        import time as _time
+        t_infer = t_env = t_gae = t_ppo = 0.0
         while total_steps < args.budget_steps:
             for t in range(t_steps):
                 obs_buf[t] = obs
                 mask_f = masks.astype(np.float32)
                 mask_buf[t] = mask_f
                 u = rng.uniform(1e-6, 1.0 - 1e-6, size=(n_envs, act_dim)).astype(np.float32)
-                gumbel = -np.log(-np.log(u))
-                act_t, logp_t, val_t = infer_step(
-                    Tensor(obs), Tensor(mask_f), Tensor(gumbel)
-                )
-                actions_np = act_t.numpy().astype(np.uint32)
+                packed_in[:, :obs_dim] = obs
+                packed_in[:, obs_dim : obs_dim + act_dim] = mask_f
+                packed_in[:, obs_dim + act_dim :] = -np.log(-np.log(u))
+                t0 = _time.perf_counter()
+                _h2d(gpu_in, packed_in)
+                out_t = infer_step(gpu_in)
+                _d2h(out_t, out_np)
+                t_infer += _time.perf_counter() - t0
+                actions_np = out_np[:, 0].astype(np.uint32)
                 act_buf[t] = actions_np
-                logp_buf[t] = logp_t.numpy()
-                val_buf[t] = val_t.numpy()
+                logp_buf[t] = out_np[:, 1]
+                val_buf[t] = out_np[:, 2]
 
                 next_seeds = np.array(
                     [args.train_start + ((seed_cursor + i) % max(args.train_count, 1)) for i in range(n_envs)],
                     dtype=np.uint64,
                 )
                 seed_cursor += n_envs
+                t0 = _time.perf_counter()
                 obs, masks, rewards, _, terminals = client.step_batch(actions_np, next_seeds)
+                t_env += _time.perf_counter() - t0
                 rew_buf[t] = rewards
                 term_buf[t] = terminals
                 total_steps += n_envs
 
-            adv_t, ret_t = gae_step(
-                Tensor(rew_buf),
-                Tensor(val_buf),
-                Tensor(term_buf.astype(np.float32)),
-                Tensor(obs),
-            )
+            t0 = _time.perf_counter()
+            term_f = term_buf.astype(np.float32)
+            _h2d(gpu_rew, rew_buf)
+            _h2d(gpu_val, val_buf)
+            _h2d(gpu_term, term_f)
+            _h2d(gpu_last_obs, obs)
+            adv_t, ret_t = gae_step(gpu_rew, gpu_val, gpu_term, gpu_last_obs)
+            _d2h(adv_t, flat_adv)
+            _d2h(ret_t, flat_ret)
+            t_gae += _time.perf_counter() - t0
+
             flat_obs = obs_buf.reshape(batch_size, obs_dim)
             flat_mask = mask_buf.reshape(batch_size, act_dim)
             flat_act = act_buf.reshape(batch_size)
             flat_logp = logp_buf.reshape(batch_size)
-            flat_adv = adv_t.numpy()
-            flat_ret = ret_t.numpy()
             flat_one_hot = np.eye(act_dim, dtype=np.float32)[flat_act]
 
+            t0 = _time.perf_counter()
             with Context(TRAINING=1):
                 for _ in range(args.epochs):
                     perm = rng.permutation(batch_size)
                     for start in range(0, batch_size, mb_size):
                         idx = perm[start : start + mb_size]
-                        ppo_update(
-                            Tensor(flat_obs[idx]),
-                            Tensor(flat_one_hot[idx]),
-                            Tensor(flat_mask[idx]),
-                            Tensor(flat_logp[idx]),
-                            Tensor(flat_adv[idx]),
-                            Tensor(flat_ret[idx]),
-                        )
+                        mb_packed_np[:, :obs_dim] = flat_obs[idx]
+                        mb_packed_np[:, obs_dim : obs_dim + act_dim] = flat_one_hot[idx]
+                        mb_packed_np[:, obs_dim + act_dim : obs_dim + 2 * act_dim] = flat_mask[idx]
+                        mb_packed_np[:, obs_dim + 2 * act_dim] = flat_logp[idx]
+                        mb_packed_np[:, obs_dim + 2 * act_dim + 1] = flat_adv[idx]
+                        mb_packed_np[:, obs_dim + 2 * act_dim + 2] = flat_ret[idx]
+                        _h2d(gpu_mb, mb_packed_np)
+                        ppo_update(gpu_mb)
+            t_ppo += _time.perf_counter() - t0
+        print(f"Timing breakdown: infer={t_infer:.2f}s env={t_env:.2f}s gae={t_gae:.2f}s ppo={t_ppo:.2f}s")
 
         checkpoint = {
             "meta": {
