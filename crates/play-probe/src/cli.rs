@@ -156,6 +156,9 @@ enum Command {
         /// Number of parallel worker threads (1 runs serially).
         #[arg(long, default_value_t = 1)]
         workers: usize,
+        /// Optional trained PolicyCheckpoint JSON to evaluate instead of RandomPolicy.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
     },
     /// Replay a saved action trace without policy inference.
     Replay {
@@ -192,6 +195,104 @@ where
     })
 }
 
+/// Entry point for a game-owned probe executable whose environment also
+/// implements [`crate::learn::LearnEnv`], enabling `run --checkpoint <ckpt.json>`.
+pub fn run_learn_cli<E, F>(meta: AdapterMeta, check: F) -> ExitCode
+where
+    E: crate::learn::LearnEnv,
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    let code = run_learn_cli_from(std::env::args_os(), meta, check);
+    ExitCode::from(code as u8)
+}
+
+/// Testable entry point for `LearnEnv` targets (supports `run --checkpoint`).
+pub fn run_learn_cli_from<E, F>(
+    args: impl IntoIterator<Item = OsString>,
+    meta: AdapterMeta,
+    check: F,
+) -> i32
+where
+    E: crate::learn::LearnEnv,
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return if err.use_stderr() {
+                exit_code::RUNNER_ERROR
+            } else {
+                exit_code::PASS
+            };
+        }
+    };
+
+    match cli.command {
+        Command::Run {
+            seed,
+            episodes,
+            max_steps,
+            out,
+            workers,
+            checkpoint: Some(ckpt_path),
+        } => {
+            let raw = match fs::read_to_string(&ckpt_path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!(
+                        "runner error: failed to read checkpoint {}: {err}",
+                        ckpt_path.display()
+                    );
+                    return exit_code::RUNNER_ERROR;
+                }
+            };
+            let ckpt: crate::learn::PolicyCheckpoint = match serde_json::from_str(&raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!(
+                        "runner error: invalid checkpoint {}: {err}",
+                        ckpt_path.display()
+                    );
+                    return exit_code::RUNNER_ERROR;
+                }
+            };
+            let abi = crate::learn::AbiSpec::for_env::<E>(&meta.game_name, &meta.adapter_version);
+            if let Err(err) = ckpt.validate(&abi) {
+                eprintln!("runner error: {err}");
+                return exit_code::RUNNER_ERROR;
+            }
+            let config = CampaignConfig {
+                seed_start: seed,
+                seed_count: episodes,
+                max_steps_per_episode: max_steps,
+            };
+            let report = run_campaign_parallel::<E, crate::learn::PolicyCheckpoint, _, _>(
+                &config,
+                workers,
+                || ckpt.clone(),
+                |env, assertions| check(env, assertions),
+            );
+            finalize_run::<E, F>(&meta, &config, &out, report, &check)
+        }
+        Command::Run {
+            seed,
+            episodes,
+            max_steps,
+            out,
+            workers,
+            checkpoint: None,
+        } => execute_run::<E, F>(&meta, seed, episodes, max_steps, workers, &out, &check),
+        Command::Replay {
+            trace,
+            minimize,
+            max_minimize_attempts,
+        } => execute_replay::<E, F>(&meta, &trace, minimize, max_minimize_attempts, &check),
+    }
+}
+
 /// Testable entry point that accepts explicit CLI arguments and returns an exit code.
 pub fn run_cli_from<E, F>(
     args: impl IntoIterator<Item = OsString>,
@@ -217,11 +318,19 @@ where
 
     match cli.command {
         Command::Run {
+            checkpoint: Some(_),
+            ..
+        } => {
+            eprintln!("runner error: --checkpoint requires `run_learn_cli` (LearnEnv)");
+            exit_code::RUNNER_ERROR
+        }
+        Command::Run {
             seed,
             episodes,
             max_steps,
             out,
             workers,
+            checkpoint: None,
         } => execute_run::<E, F>(&meta, seed, episodes, max_steps, workers, &out, &check),
         Command::Replay {
             trace,
@@ -256,7 +365,21 @@ where
         || RandomPolicy,
         |env, assertions| check(env, assertions),
     );
+    finalize_run::<E, F>(meta, &config, out_dir, report, check)
+}
 
+fn finalize_run<E, F>(
+    meta: &AdapterMeta,
+    config: &CampaignConfig,
+    out_dir: &Path,
+    report: play_probe_core::CampaignReport<E::Action>,
+    check: &F,
+) -> i32
+where
+    E: Environment,
+    E::Action: Serialize + DeserializeOwned + PartialEq,
+    F: Fn(&E, &mut Assertions),
+{
     let traces_dir = out_dir.join("traces");
     if let Err(err) = fs::create_dir_all(&traces_dir) {
         eprintln!(
