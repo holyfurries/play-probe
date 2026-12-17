@@ -1525,6 +1525,7 @@ dependencies = [
  "bevy",
  "clap",
  "play-probe-core",
+ "play-probe-jev",
  "play-probe-policies",
  "serde",
  "serde_json",

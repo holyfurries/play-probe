@@ -11,5 +11,6 @@ repository = "https://github.com/holyfurries/play-probe"
 
 [workspace.dependencies]
 play-probe-core = { path = "crates/core" }
+play-probe-jev = { path = "crates/jev" }
 play-probe-policies = { path = "crates/policies" }
 serde = { version = "1", features = ["derive"] }

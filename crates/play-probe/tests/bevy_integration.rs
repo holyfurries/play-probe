@@ -152,7 +152,7 @@ fn finds_and_reproduces_closed_door_bug_deterministically() {
     let r1 = BevyProbe::<ClosedDoorGame>::replay(first.seed, &first.actions);
     let r2 = BevyProbe::<ClosedDoorGame>::replay(first.seed, &first.actions);
 
-    assert!(r1.failed && r2.failed);
+    assert!(r1.failed() && r2.failed());
     assert_eq!(r1.final_hash, r2.final_hash);
     assert_eq!(r1.trace.actions, r2.trace.actions);
 

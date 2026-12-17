@@ -8,9 +8,9 @@ pub use play_probe_policies as policies;
 
 pub use play_probe_core::{
     AbComparison, Assertions, CampaignConfig, CampaignReport, Environment, Episode, Outcome,
-    PairedScores, Policy, PropertyKind, PropertyStats, SeedRng, Trace, compare_campaigns,
-    minimize_failure, replay_trace, run_campaign, run_campaign_parallel,
-    run_campaign_parallel_with, shrink_trace,
+    PairedScores, Policy, PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Trace,
+    compare_campaigns, minimize_failure, replay_checked, replay_trace, run_campaign,
+    run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
 };
 pub use play_probe_policies::{
     ActionPrior, GuidedMctsPolicy, Hierarchy, MctsPolicy, RandomPolicy, SearchProfile,
@@ -21,3 +21,6 @@ pub mod bevy;
 
 #[cfg(feature = "cli")]
 pub mod cli;
+
+#[cfg(feature = "jev")]
+pub use play_probe_jev as jev;

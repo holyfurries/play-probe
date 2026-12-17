@@ -650,6 +650,125 @@ where
     }
 }
 
+/// Detailed result of replaying a recorded action sequence with legality and
+/// hash verification.
+#[derive(Clone, Debug)]
+pub struct ReplayOutcome<A> {
+    pub trace: Trace<A>,
+    pub first_failing_step: Option<usize>,
+    pub failed_assertions: Vec<String>,
+    pub illegal_action_at_step: Option<usize>,
+    pub final_hash: u64,
+}
+
+impl<A> ReplayOutcome<A> {
+    pub fn failed(&self) -> bool {
+        !self.failed_assertions.is_empty()
+    }
+}
+
+/// Replays a recorded action sequence on a fresh environment from `seed`,
+/// verifying that each action is legal before stepping and recording the first
+/// failing `always` assertion and final state hash.
+pub fn replay_checked<E, F>(
+    seed: u64,
+    actions: &[E::Action],
+    check: &mut F,
+) -> ReplayOutcome<E::Action>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed(seed);
+    let mut assertions = Assertions::default();
+    let mut legal = Vec::new();
+    let mut executed = Vec::with_capacity(actions.len());
+
+    check(&env, &mut assertions);
+    let mut failed = always_failure_names(&assertions);
+    if !failed.is_empty() {
+        return ReplayOutcome {
+            trace: Trace {
+                seed,
+                actions: executed,
+                terminal_score: env.score(),
+                steps: 0,
+            },
+            first_failing_step: Some(0),
+            failed_assertions: failed,
+            illegal_action_at_step: None,
+            final_hash: env.state_hash(),
+        };
+    }
+
+    for (idx, action) in actions.iter().enumerate() {
+        if env.is_terminal() {
+            break;
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        if !legal.contains(action) {
+            let steps = executed.len();
+            return ReplayOutcome {
+                trace: Trace {
+                    seed,
+                    actions: executed,
+                    terminal_score: env.score(),
+                    steps,
+                },
+                first_failing_step: None,
+                failed_assertions: Vec::new(),
+                illegal_action_at_step: Some(idx + 1),
+                final_hash: env.state_hash(),
+            };
+        }
+        env.step(action);
+        executed.push(action.clone());
+        assertions.at_step(executed.len());
+        check(&env, &mut assertions);
+        failed = always_failure_names(&assertions);
+        if !failed.is_empty() {
+            let steps = executed.len();
+            return ReplayOutcome {
+                trace: Trace {
+                    seed,
+                    actions: executed,
+                    terminal_score: env.score(),
+                    steps,
+                },
+                first_failing_step: Some(idx + 1),
+                failed_assertions: failed,
+                illegal_action_at_step: None,
+                final_hash: env.state_hash(),
+            };
+        }
+    }
+
+    let steps = executed.len();
+    ReplayOutcome {
+        trace: Trace {
+            seed,
+            actions: executed,
+            terminal_score: env.score(),
+            steps,
+        },
+        first_failing_step: None,
+        failed_assertions: Vec::new(),
+        illegal_action_at_step: None,
+        final_hash: env.state_hash(),
+    }
+}
+
+fn always_failure_names(assertions: &Assertions) -> Vec<String> {
+    assertions
+        .properties()
+        .iter()
+        .filter(|(_, s)| s.kind == PropertyKind::Always && s.failed_count > 0)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// Replays a recorded action sequence on a fresh environment from `seed`.
 /// Returns the resulting trace and whether any `always` invariant failed.
 pub fn replay_trace<E, F>(

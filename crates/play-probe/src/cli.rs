@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use play_probe_core::{
-    Assertions, CampaignConfig, Environment, Outcome, PropertyKind, Trace, minimize_failure,
-    run_campaign,
+    Assertions, CampaignConfig, Environment, Outcome, minimize_failure, replay_checked,
+    run_campaign_parallel,
 };
 use play_probe_policies::RandomPolicy;
 use serde::de::DeserializeOwned;
@@ -104,6 +104,9 @@ enum Command {
         /// Output directory for manifest, summary, and failing traces.
         #[arg(long, default_value = "play-probe-out")]
         out: PathBuf,
+        /// Number of parallel worker threads (1 runs serially).
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
     },
     /// Replay a saved action trace without policy inference.
     Replay {
@@ -122,8 +125,8 @@ enum Command {
 pub fn run_cli<E, F>(meta: AdapterMeta, check: F) -> ExitCode
 where
     E: Environment,
-    E::Action: Serialize + DeserializeOwned + PartialEq,
-    F: FnMut(&E, &mut Assertions),
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
 {
     let code = run_cli_from(std::env::args_os(), meta, check);
     ExitCode::from(code as u8)
@@ -133,7 +136,7 @@ where
 pub fn run_bevy_cli<G>(meta: AdapterMeta) -> ExitCode
 where
     G: crate::bevy::BevyGame,
-    G::Action: Serialize + DeserializeOwned + PartialEq,
+    G::Action: Serialize + DeserializeOwned + PartialEq + Send,
 {
     run_cli::<crate::bevy::BevyEnv<G>, _>(meta, |env, assertions| {
         env.check(assertions);
@@ -144,12 +147,12 @@ where
 pub fn run_cli_from<E, F>(
     args: impl IntoIterator<Item = OsString>,
     meta: AdapterMeta,
-    mut check: F,
+    check: F,
 ) -> i32
 where
     E: Environment,
-    E::Action: Serialize + DeserializeOwned + PartialEq,
-    F: FnMut(&E, &mut Assertions),
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
 {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
@@ -169,12 +172,13 @@ where
             episodes,
             max_steps,
             out,
-        } => execute_run::<E, F>(&meta, seed, episodes, max_steps, &out, &mut check),
+            workers,
+        } => execute_run::<E, F>(&meta, seed, episodes, max_steps, workers, &out, &check),
         Command::Replay {
             trace,
             minimize,
             max_minimize_attempts,
-        } => execute_replay::<E, F>(&meta, &trace, minimize, max_minimize_attempts, &mut check),
+        } => execute_replay::<E, F>(&meta, &trace, minimize, max_minimize_attempts, &check),
     }
 }
 
@@ -183,23 +187,26 @@ fn execute_run<E, F>(
     seed: u64,
     episodes: u64,
     max_steps: usize,
+    workers: usize,
     out_dir: &Path,
-    check: &mut F,
+    check: &F,
 ) -> i32
 where
     E: Environment,
-    E::Action: Serialize + DeserializeOwned + PartialEq,
-    F: FnMut(&E, &mut Assertions),
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
 {
     let config = CampaignConfig {
         seed_start: seed,
         seed_count: episodes,
         max_steps_per_episode: max_steps,
     };
-    let mut policy = RandomPolicy;
-    let report = run_campaign::<E, RandomPolicy, _>(&config, &mut policy, |env, assertions| {
-        check(env, assertions);
-    });
+    let report = run_campaign_parallel::<E, RandomPolicy, _, _>(
+        &config,
+        workers,
+        || RandomPolicy,
+        |env, assertions| check(env, assertions),
+    );
 
     let traces_dir = out_dir.join("traces");
     if let Err(err) = fs::create_dir_all(&traces_dir) {
@@ -225,11 +232,12 @@ where
     }
 
     let mut findings = Vec::new();
+    let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
     for ep in &report.episodes {
         if ep.failures.is_empty() {
             continue;
         }
-        let outcome = replay_exact::<E, F>(ep.trace.seed, &ep.trace.actions, check);
+        let outcome = replay_checked::<E, _>(ep.trace.seed, &ep.trace.actions, &mut check_mut);
         let trace_rel = format!("traces/seed-{}.json", ep.trace.seed);
         let trace_path = out_dir.join(&trace_rel);
         let saved = SavedTrace {
@@ -241,7 +249,7 @@ where
             first_failing_step: outcome.first_failing_step,
             failed_assertions: outcome.failed_assertions.clone(),
             final_hash: outcome.final_hash,
-            actions: outcome.executed,
+            actions: outcome.trace.actions,
         };
         if let Err(err) = write_json(&trace_path, &saved) {
             eprintln!(
@@ -302,12 +310,12 @@ fn execute_replay<E, F>(
     trace_path: &Path,
     minimize: bool,
     max_minimize_attempts: usize,
-    check: &mut F,
+    check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
-    F: FnMut(&E, &mut Assertions),
+    F: Fn(&E, &mut Assertions),
 {
     let raw = match fs::read_to_string(trace_path) {
         Ok(raw) => raw,
@@ -344,7 +352,8 @@ where
         return exit_code::RUNNER_ERROR;
     }
 
-    let outcome = replay_exact::<E, F>(saved.seed, &saved.actions, check);
+    let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
+    let outcome = replay_checked::<E, _>(saved.seed, &saved.actions, &mut check_mut);
     if let Some(bad_step) = outcome.illegal_action_at_step {
         eprintln!(
             "DIVERGENCE: recorded action at step {bad_step} is not legal in seed {}",
@@ -353,7 +362,7 @@ where
         return exit_code::REPLAY_DIVERGENCE;
     }
 
-    if !outcome.failed_assertions.is_empty() {
+    if outcome.failed() {
         if saved.final_hash != 0 && outcome.final_hash != saved.final_hash {
             eprintln!(
                 "DIVERGENCE: failure reproduced on seed {}, but final hash {:#018x} != recorded {:#018x}",
@@ -365,30 +374,17 @@ where
             "REPRODUCED: {} (seed {}, step {}, hash {:#018x})",
             outcome.failed_assertions.join(", "),
             saved.seed,
-            outcome.first_failing_step.unwrap_or(outcome.executed.len()),
+            outcome.first_failing_step.unwrap_or(outcome.trace.steps),
             outcome.final_hash
         );
         if minimize {
-            let base = Trace {
-                seed: saved.seed,
-                actions: outcome.executed.clone(),
-                terminal_score: 0.0,
-                steps: outcome.executed.len(),
-            };
+            let base = outcome.trace.clone();
             if let Some(shrunk) = minimize_failure(&base, max_minimize_attempts, |candidate| {
-                let res = replay_exact::<E, F>(saved.seed, candidate, check);
-                if res.illegal_action_at_step.is_none() && !res.failed_assertions.is_empty() {
-                    Some(Trace {
-                        seed: saved.seed,
-                        actions: res.executed.clone(),
-                        terminal_score: 0.0,
-                        steps: res.executed.len(),
-                    })
-                } else {
-                    None
-                }
+                let res = replay_checked::<E, _>(saved.seed, candidate, &mut check_mut);
+                (res.illegal_action_at_step.is_none() && res.failed()).then_some(res.trace)
             }) {
-                let min_outcome = replay_exact::<E, F>(saved.seed, &shrunk.actions, check);
+                let min_outcome =
+                    replay_checked::<E, _>(saved.seed, &shrunk.actions, &mut check_mut);
                 let min_trace = SavedTrace {
                     schema_version: SCHEMA_VERSION,
                     game_name: meta.game_name.clone(),
@@ -398,7 +394,7 @@ where
                     first_failing_step: min_outcome.first_failing_step,
                     failed_assertions: min_outcome.failed_assertions,
                     final_hash: min_outcome.final_hash,
-                    actions: min_outcome.executed,
+                    actions: min_outcome.trace.actions,
                 };
                 let min_path = minimized_path(trace_path);
                 if let Err(err) = write_json(&min_path, &min_trace) {
@@ -432,90 +428,9 @@ where
 
     println!(
         "PASS: trace for seed {} ({} steps) passed all assertions",
-        saved.seed,
-        outcome.executed.len()
+        saved.seed, outcome.trace.steps
     );
     exit_code::PASS
-}
-
-struct ExactReplay<A> {
-    executed: Vec<A>,
-    first_failing_step: Option<usize>,
-    failed_assertions: Vec<String>,
-    illegal_action_at_step: Option<usize>,
-    final_hash: u64,
-}
-
-fn replay_exact<E, F>(seed: u64, actions: &[E::Action], check: &mut F) -> ExactReplay<E::Action>
-where
-    E: Environment,
-    E::Action: PartialEq,
-    F: FnMut(&E, &mut Assertions),
-{
-    let mut env = E::from_seed(seed);
-    let mut assertions = Assertions::default();
-    let mut legal = Vec::new();
-    let mut executed = Vec::with_capacity(actions.len());
-
-    check(&env, &mut assertions);
-    let mut failed = always_failures(&assertions);
-    if !failed.is_empty() {
-        return ExactReplay {
-            executed,
-            first_failing_step: Some(0),
-            failed_assertions: failed,
-            illegal_action_at_step: None,
-            final_hash: env.state_hash(),
-        };
-    }
-
-    for (idx, action) in actions.iter().enumerate() {
-        if env.is_terminal() {
-            break;
-        }
-        legal.clear();
-        env.legal_actions(&mut legal);
-        if !legal.contains(action) {
-            return ExactReplay {
-                executed,
-                first_failing_step: None,
-                failed_assertions: Vec::new(),
-                illegal_action_at_step: Some(idx + 1),
-                final_hash: env.state_hash(),
-            };
-        }
-        env.step(action);
-        executed.push(action.clone());
-        assertions.at_step(executed.len());
-        check(&env, &mut assertions);
-        failed = always_failures(&assertions);
-        if !failed.is_empty() {
-            return ExactReplay {
-                executed,
-                first_failing_step: Some(idx + 1),
-                failed_assertions: failed,
-                illegal_action_at_step: None,
-                final_hash: env.state_hash(),
-            };
-        }
-    }
-
-    ExactReplay {
-        executed,
-        first_failing_step: None,
-        failed_assertions: Vec::new(),
-        illegal_action_at_step: None,
-        final_hash: env.state_hash(),
-    }
-}
-
-fn always_failures(assertions: &Assertions) -> Vec<String> {
-    assertions
-        .properties()
-        .iter()
-        .filter(|(_, s)| s.kind == PropertyKind::Always && s.failed_count > 0)
-        .map(|(name, _)| name.clone())
-        .collect()
 }
 
 fn minimized_path(original: &Path) -> PathBuf {

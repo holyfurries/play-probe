@@ -10,8 +10,8 @@ use std::marker::PhantomData;
 use bevy::app::App;
 use bevy::ecs::world::World;
 use play_probe_core::{
-    Assertions, CampaignConfig, CampaignReport, Environment, Outcome, Policy, PropertyKind, Trace,
-    replay_trace, run_campaign, shrink_trace,
+    Assertions, CampaignConfig, CampaignReport, Environment, Outcome, Policy, ReplayOutcome, Trace,
+    replay_checked, replay_trace, run_campaign, shrink_trace,
 };
 
 /// Game-supplied hooks that connect a headless Bevy [`App`] to `play-probe`.
@@ -165,14 +165,6 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
     }
 }
 
-/// Result of replaying a recorded action trace against a [`BevyGame`].
-#[derive(Clone, Debug)]
-pub struct ReplayResult<A> {
-    pub trace: Trace<A>,
-    pub failed: bool,
-    pub final_hash: u64,
-}
-
 /// Thin runner that wires a [`BevyGame`] into `play-probe-core`'s campaign,
 /// replay, and shrinking functions.
 pub struct BevyProbe<G: BevyGame> {
@@ -194,43 +186,14 @@ impl<G: BevyGame> BevyProbe<G> {
         })
     }
 
-    pub fn replay(seed: u64, actions: &[G::Action]) -> ReplayResult<G::Action> {
-        let mut env = BevyEnv::<G>::from_seed(seed);
-        let mut assertions = Assertions::default();
-        let mut executed = Vec::with_capacity(actions.len());
-
-        let has_always_failure = |a: &Assertions| {
-            a.properties()
-                .values()
-                .any(|s| s.kind == PropertyKind::Always && s.failed_count > 0)
+    pub fn replay(seed: u64, actions: &[G::Action]) -> ReplayOutcome<G::Action>
+    where
+        G::Action: PartialEq,
+    {
+        let mut check = |env: &BevyEnv<G>, assertions: &mut Assertions| {
+            env.check(assertions);
         };
-
-        env.check(&mut assertions);
-        for action in actions {
-            if env.is_terminal() {
-                break;
-            }
-            env.step(action);
-            executed.push(action.clone());
-            assertions.at_step(executed.len());
-            env.check(&mut assertions);
-            if has_always_failure(&assertions) {
-                break;
-            }
-        }
-
-        let failed = has_always_failure(&assertions);
-        let steps = executed.len();
-        ReplayResult {
-            trace: Trace {
-                seed,
-                actions: executed,
-                terminal_score: env.score(),
-                steps,
-            },
-            failed,
-            final_hash: env.state_hash(),
-        }
+        replay_checked::<BevyEnv<G>, _>(seed, actions, &mut check)
     }
 
     pub fn shrink(trace: &Trace<G::Action>, max_attempts: usize) -> Trace<G::Action> {
