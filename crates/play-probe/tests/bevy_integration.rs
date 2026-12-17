@@ -70,7 +70,7 @@ struct ClosedDoorGame;
 impl BevyGame for ClosedDoorGame {
     type Action = Command;
 
-    fn build_app(seed: u64) -> App {
+    fn build(seed: u64) -> (Self, App) {
         let mut rng = SeedRng::new(seed);
         let mut app = App::new();
         app.insert_resource(RoomState {
@@ -81,10 +81,10 @@ impl BevyGame for ClosedDoorGame {
         });
         app.insert_resource(PendingCommand::default());
         app.add_systems(FixedUpdate, step_room);
-        app
+        (Self, app)
     }
 
-    fn legal_actions(world: &World, out: &mut Vec<Self::Action>) {
+    fn legal_actions(&self, world: &World, out: &mut Vec<Self::Action>) {
         let room = world.resource::<RoomState>();
         if room.player_x > 0 {
             out.push(Command::Left);
@@ -98,25 +98,25 @@ impl BevyGame for ClosedDoorGame {
         }
     }
 
-    fn submit_action(world: &mut World, action: &Self::Action) {
+    fn submit_action(&mut self, world: &mut World, action: &Self::Action) {
         world.resource_mut::<PendingCommand>().0 = Some(*action);
     }
 
-    fn step_app(app: &mut App) {
+    fn step_app(&mut self, app: &mut App) {
         app.world_mut().run_schedule(FixedUpdate);
     }
 
-    fn is_terminal(world: &World) -> bool {
+    fn is_terminal(&self, world: &World) -> bool {
         let room = world.resource::<RoomState>();
         room.player_x == GOAL_X || room.crossed_closed_door
     }
 
-    fn check(world: &World, assertions: &mut Assertions) {
+    fn check(&self, world: &World, assertions: &mut Assertions) {
         let room = world.resource::<RoomState>();
         assertions.always("never_cross_closed_door", !room.crossed_closed_door);
     }
 
-    fn state_hash(world: &World) -> u64 {
+    fn state_hash(&self, world: &World) -> u64 {
         let room = world.resource::<RoomState>();
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
         for v in [

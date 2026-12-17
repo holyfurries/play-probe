@@ -136,7 +136,7 @@ where
     G::Action: Serialize + DeserializeOwned + PartialEq,
 {
     run_cli::<crate::bevy::BevyEnv<G>, _>(meta, |env, assertions| {
-        G::check(env.world(), assertions);
+        env.check(assertions);
     })
 }
 

@@ -15,34 +15,51 @@ use play_probe_core::{
 };
 
 /// Game-supplied hooks that connect a headless Bevy [`App`] to `play-probe`.
+///
+/// Implement this on a unit struct for stateless adapters, or on a struct
+/// holding per-episode adapter state (such as a cached state hash or counters
+/// that should not live inside the game's Bevy `World`).
 pub trait BevyGame: Sized {
     type Action: Clone + Debug;
 
-    /// Build a fresh, seeded headless Bevy [`App`] on the current thread.
-    fn build_app(seed: u64) -> App;
+    /// Build a fresh adapter state and seeded headless Bevy [`App`] on the current thread.
+    fn build(seed: u64) -> (Self, App);
 
     /// Append the legal actions for the current world state into `out`.
-    fn legal_actions(world: &World, out: &mut Vec<Self::Action>);
+    fn legal_actions(&self, world: &World, out: &mut Vec<Self::Action>);
 
     /// Submit `action` through the game's normal command/input path.
-    fn submit_action(world: &mut World, action: &Self::Action);
+    ///
+    /// Called by the default [`BevyGame::step`] implementation.
+    fn submit_action(&mut self, _world: &mut World, _action: &Self::Action) {}
 
     /// Advance the simulation by one decision step.
     ///
-    /// Defaults to `app.update()`. Override to step a fixed schedule directly
-    /// (for example, `app.world_mut().run_schedule(FixedUpdate)`).
-    fn step_app(app: &mut App) {
+    /// Called by the default [`BevyGame::step`] implementation. Defaults to
+    /// `app.update()`. Override to step a fixed schedule directly (for example,
+    /// `app.world_mut().run_schedule(FixedUpdate)`).
+    fn step_app(&mut self, app: &mut App) {
         app.update();
     }
 
+    /// Execute one decision step (submit action, advance simulation, and update
+    /// any adapter-side state such as a cached simulation hash).
+    ///
+    /// Override this when a decision spans multiple fixed ticks or needs
+    /// `&mut App` / `&mut World` after stepping.
+    fn step(&mut self, app: &mut App, action: &Self::Action) {
+        self.submit_action(app.world_mut(), action);
+        self.step_app(app);
+    }
+
     /// Return `true` when the episode has ended.
-    fn is_terminal(world: &World) -> bool;
+    fn is_terminal(&self, world: &World) -> bool;
 
     /// Check `always` invariants and `sometimes` reachability on the current world.
-    fn check(world: &World, assertions: &mut Assertions);
+    fn check(&self, world: &World, assertions: &mut Assertions);
 
     /// Optional scalar score for search policies and campaign reporting.
-    fn score(_world: &World) -> f64 {
+    fn score(&self, _world: &World) -> f64 {
         0.0
     }
 
@@ -50,34 +67,42 @@ pub trait BevyGame: Sized {
     ///
     /// Defaults to `0`. Supply a deterministic hash of your simulation state
     /// when you want replay verification to detect divergence.
-    fn state_hash(_world: &World) -> u64 {
+    fn state_hash(&self, _world: &World) -> u64 {
         0
     }
 
     /// Optional terminal outcome classification.
-    fn outcome(_world: &World) -> Outcome {
+    fn outcome(&self, _world: &World) -> Outcome {
         Outcome::Terminal
     }
 
     /// Optional per-episode metrics.
-    fn metrics(_world: &World) -> BTreeMap<String, f64> {
+    fn metrics(&self, _world: &World) -> BTreeMap<String, f64> {
         BTreeMap::new()
     }
 
     /// Optional human-readable end reason.
-    fn end_reason(_world: &World) -> Option<String> {
+    fn end_reason(&self, _world: &World) -> Option<String> {
         None
     }
 }
 
-/// [`Environment`] adapter that owns a single headless Bevy [`App`] on the
-/// current thread.
+/// [`Environment`] adapter that owns a single headless Bevy [`App`] and its
+/// per-episode adapter state on the current thread.
 pub struct BevyEnv<G: BevyGame> {
+    game: G,
     app: App,
-    _marker: PhantomData<G>,
 }
 
 impl<G: BevyGame> BevyEnv<G> {
+    pub fn game(&self) -> &G {
+        &self.game
+    }
+
+    pub fn game_mut(&mut self) -> &mut G {
+        &mut self.game
+    }
+
     pub fn world(&self) -> &World {
         self.app.world()
     }
@@ -93,49 +118,50 @@ impl<G: BevyGame> BevyEnv<G> {
     pub fn app_mut(&mut self) -> &mut App {
         &mut self.app
     }
+
+    pub fn check(&self, assertions: &mut Assertions) {
+        self.game.check(self.app.world(), assertions);
+    }
 }
 
 impl<G: BevyGame> Environment for BevyEnv<G> {
     type Action = G::Action;
 
     fn from_seed(seed: u64) -> Self {
-        Self {
-            app: G::build_app(seed),
-            _marker: PhantomData,
-        }
+        let (game, app) = G::build(seed);
+        Self { game, app }
     }
 
     fn legal_actions(&self, out: &mut Vec<Self::Action>) {
-        G::legal_actions(self.app.world(), out);
+        self.game.legal_actions(self.app.world(), out);
     }
 
     fn step(&mut self, action: &Self::Action) {
-        G::submit_action(self.app.world_mut(), action);
-        G::step_app(&mut self.app);
+        self.game.step(&mut self.app, action);
     }
 
     fn is_terminal(&self) -> bool {
-        G::is_terminal(self.app.world())
+        self.game.is_terminal(self.app.world())
     }
 
     fn score(&self) -> f64 {
-        G::score(self.app.world())
+        self.game.score(self.app.world())
     }
 
     fn state_hash(&self) -> u64 {
-        G::state_hash(self.app.world())
+        self.game.state_hash(self.app.world())
     }
 
     fn outcome(&self) -> Outcome {
-        G::outcome(self.app.world())
+        self.game.outcome(self.app.world())
     }
 
     fn metrics(&self) -> BTreeMap<String, f64> {
-        G::metrics(self.app.world())
+        self.game.metrics(self.app.world())
     }
 
     fn end_reason(&self) -> Option<String> {
-        G::end_reason(self.app.world())
+        self.game.end_reason(self.app.world())
     }
 }
 
@@ -164,7 +190,7 @@ impl<G: BevyGame> BevyProbe<G> {
 
     pub fn run<P: Policy<BevyEnv<G>>>(&self, policy: &mut P) -> CampaignReport<G::Action> {
         run_campaign::<BevyEnv<G>, P, _>(&self.config, policy, |env, assertions| {
-            G::check(env.world(), assertions);
+            env.check(assertions);
         })
     }
 
@@ -179,7 +205,7 @@ impl<G: BevyGame> BevyProbe<G> {
                 .any(|s| s.kind == PropertyKind::Always && s.failed_count > 0)
         };
 
-        G::check(env.world(), &mut assertions);
+        env.check(&mut assertions);
         for action in actions {
             if env.is_terminal() {
                 break;
@@ -187,7 +213,7 @@ impl<G: BevyGame> BevyProbe<G> {
             env.step(action);
             executed.push(action.clone());
             assertions.at_step(executed.len());
-            G::check(env.world(), &mut assertions);
+            env.check(&mut assertions);
             if has_always_failure(&assertions) {
                 break;
             }
@@ -209,7 +235,7 @@ impl<G: BevyGame> BevyProbe<G> {
 
     pub fn shrink(trace: &Trace<G::Action>, max_attempts: usize) -> Trace<G::Action> {
         let mut check = |env: &BevyEnv<G>, assertions: &mut Assertions| {
-            G::check(env.world(), assertions);
+            env.check(assertions);
         };
         shrink_trace::<BevyEnv<G>, _>(trace, max_attempts, &mut check)
     }
@@ -217,7 +243,7 @@ impl<G: BevyGame> BevyProbe<G> {
     /// Replays using `play_probe_core::replay_trace` directly.
     pub fn replay_core(seed: u64, actions: &[G::Action]) -> (Trace<G::Action>, bool) {
         let mut check = |env: &BevyEnv<G>, assertions: &mut Assertions| {
-            G::check(env.world(), assertions);
+            env.check(assertions);
         };
         replay_trace::<BevyEnv<G>, _>(seed, actions, &mut check)
     }
