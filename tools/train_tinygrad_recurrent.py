@@ -176,10 +176,13 @@ def main():
 
     model = RecurrentCnnActorCritic(H)
     if args.resume:
-        d = np.load(args.resume)
-        for k, v in nn.state.get_state_dict(model).items():
-            if k in d:
-                v.assign(Tensor(d[k])).realize()
+        if args.resume.endswith(".safetensors"):
+            nn.state.load_state_dict(model, nn.state.safe_load(args.resume), strict=False)
+        else:
+            d = np.load(args.resume)
+            for k, v in nn.state.get_state_dict(model).items():
+                if k in d:
+                    v.assign(Tensor(d[k])).realize()
         print(f"Resumed weights from {args.resume}", flush=True)
     params = nn.state.get_parameters(model)
     opt = nn.optim.Adam(params, lr=args.lr, eps=1e-5)
@@ -450,8 +453,11 @@ def main():
                 flush=True,
             )
 
-    state = {k: v.numpy() for k, v in nn.state.get_state_dict(model).items()}
-    np.savez(args.out, **state)
+    if args.out.endswith(".safetensors"):
+        nn.state.safe_save(nn.state.get_state_dict(model), args.out)
+    else:
+        state = {k: v.numpy() for k, v in nn.state.get_state_dict(model).items()}
+        np.savez(args.out, **state)
     print(f"Saved recurrent CNN+GRU checkpoint to {args.out}", flush=True)
 
     eval_seeds = np.arange(2000, 2000 + args.eval_count, dtype=np.uint64)
