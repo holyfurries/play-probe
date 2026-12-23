@@ -463,3 +463,84 @@ fn snapshot_cli_uses_zero_replay_restores_and_supports_no_snapshots_flag() {
     let _ = fs::remove_dir_all(&snap_dir);
     let _ = fs::remove_dir_all(&nosnap_dir);
 }
+
+#[test]
+fn corpus_resumption_duration_stop_on_fail_and_batch_replay() {
+    let run1 = temp_out_dir("corpus-run1");
+    let run2 = temp_out_dir("corpus-run2");
+
+    // 1. Run explore with --stop-on-fail -> stops well before 256 branches.
+    let code1 = run_snapshot_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "20",
+            "--branches",
+            "256",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--stop-on-fail",
+            "--out",
+            run1.to_str().unwrap(),
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(code1, exit_code::ASSERTION_FAILED);
+    let sum1: Summary =
+        serde_json::from_str(&fs::read_to_string(run1.join("summary.json")).unwrap()).unwrap();
+    let exp1 = sum1.exploration.unwrap();
+    assert!(exp1.branches_run < 256);
+
+    // 2. Warm-start a timed second run on the repaired game from run1's corpus.
+    let code2 = run_snapshot_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--corpus",
+            run1.to_str().unwrap(),
+            "--duration",
+            "25ms",
+            "--max-steps",
+            "20",
+            "--wave-size",
+            "8",
+            "--out",
+            run2.to_str().unwrap(),
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(code2, exit_code::PASS);
+    let sum2: Summary =
+        serde_json::from_str(&fs::read_to_string(run2.join("summary.json")).unwrap()).unwrap();
+    let exp2 = sum2.exploration.unwrap();
+    assert!(exp2.corpus_traces > 0);
+    assert!(exp2.corpus_cells_seeded > 0);
+    assert!(exp2.waves_run >= 1);
+
+    // 3. Batch-replay run1's entire directory: fails on broken game, passes on repaired game!
+    let batch_broken = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&["play-probe", "replay", run1.to_str().unwrap()]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(batch_broken, exit_code::ASSERTION_FAILED);
+
+    let batch_fixed = run_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&["play-probe", "replay", run1.to_str().unwrap()]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(batch_fixed, exit_code::PASS);
+
+    let _ = fs::remove_dir_all(&run1);
+    let _ = fs::remove_dir_all(&run2);
+}

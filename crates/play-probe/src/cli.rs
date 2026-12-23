@@ -13,7 +13,8 @@ use play_probe_core::{
     minimize_failure, replay_checked_with_faults, run_campaign_parallel_with,
 };
 use play_probe_policies::explore::{
-    ExploreConfig, ExploreError, ExploreReport, explore, explore_snapshotted,
+    CorpusTrace, ExploreConfig, ExploreError, ExploreReport, explore_snapshotted_with_corpus,
+    explore_with_corpus,
 };
 use play_probe_policies::{RandomPolicy, StickyRandomPolicy};
 use serde::de::DeserializeOwned;
@@ -114,6 +115,14 @@ pub struct ExplorationSummary {
     pub replayed_steps: u64,
     #[serde(default)]
     pub snapshot_restores: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub corpus_traces: usize,
+    #[serde(default)]
+    pub corpus_cells_seeded: usize,
+    #[serde(default)]
+    pub corpus_truncated: usize,
     pub cells_discovered: usize,
     pub frontier: Vec<CellSummary>,
 }
@@ -393,6 +402,30 @@ pub fn run_query_dir(root: &Path, filter: &QueryFilter, limit: usize) -> i32 {
     exit_code::PASS
 }
 
+fn parse_duration_ms(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim().to_ascii_lowercase();
+    let (digits, mult) = if let Some(s) = trimmed.strip_suffix("ms") {
+        (s, 1_u64)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1_000_u64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60_000_u64)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600_000_u64)
+    } else {
+        (trimmed.as_str(), 1_000_u64)
+    };
+    let val: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|err| format!("invalid duration {input:?}: {err}"))?;
+    if val == 0 {
+        return Err("duration must be positive".to_owned());
+    }
+    val.checked_mul(mult)
+        .ok_or_else(|| format!("duration overflow for {input:?}"))
+}
+
 fn parse_u64_radix(input: &str) -> Result<u64, String> {
     let trimmed = input.trim();
     if let Some(hex) = trimmed
@@ -454,9 +487,9 @@ enum Command {
         /// Maximum total steps per trace (prefix + suffix).
         #[arg(long, default_value_t = 128)]
         max_steps: usize,
-        /// Total exploration branches across all waves.
-        #[arg(long, default_value_t = 128)]
-        branches: usize,
+        /// Total exploration branches across all waves (defaults to 128, or 1_000_000 when `--duration` is set).
+        #[arg(long)]
+        branches: Option<usize>,
         /// New steps explored per branch after restoring a prefix.
         #[arg(long, default_value_t = 48)]
         branch_steps: usize,
@@ -481,6 +514,15 @@ enum Command {
         /// Disable in-memory snapshot fast-path on `Snapshot` targets (forces prefix replay).
         #[arg(long)]
         no_snapshots: bool,
+        /// Optional wall-clock time budget checked cleanly between waves (e.g. `500ms`, `30s`, `2m`).
+        #[arg(long, value_parser = parse_duration_ms)]
+        duration: Option<u64>,
+        /// Stop after corpus ingestion or the first wave that triggers an `always` failure.
+        #[arg(long)]
+        stop_on_fail: bool,
+        /// Warm-start the archive from a prior campaign directory, trace directory, or trace file (repeatable).
+        #[arg(long)]
+        corpus: Vec<PathBuf>,
         /// Output directory for manifest, summary, findings, and witnesses.
         #[arg(long, default_value = "play-probe-out")]
         out: PathBuf,
@@ -488,11 +530,11 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         workers: usize,
     },
-    /// Replay a saved action trace without policy inference.
+    /// Replay a saved action trace file or every `.json` trace in a directory.
     Replay {
-        /// Path to a saved trace JSON file.
+        /// Path to a saved trace JSON file or directory of traces.
         trace: PathBuf,
-        /// Shrink a reproducing failure and save `<trace>.minimized.json`.
+        /// Shrink reproducing failures and save `<trace>.minimized.json`.
         #[arg(long)]
         minimize: bool,
         /// Maximum shrinking attempts when `--minimize` is set.
@@ -630,6 +672,9 @@ where
             no_swarm,
             fault_bits,
             no_snapshots,
+            duration,
+            stop_on_fail,
+            corpus,
             out,
             workers,
         } => {
@@ -645,15 +690,21 @@ where
                 max_hold,
                 !no_swarm,
                 fault_bits,
+                duration,
+                stop_on_fail,
                 workers,
             ) {
                 Ok(cfg) => cfg,
                 Err(code) => return code,
             };
+            let corpus_traces = match load_corpus_traces::<E::Action>(&meta, &corpus) {
+                Ok(traces) => traces,
+                Err(code) => return code,
+            };
             if no_snapshots {
-                execute_explore::<E, F>(&meta, &config, &out, &check)
+                execute_explore::<E, F>(&meta, &config, &corpus_traces, &out, &check)
             } else {
-                execute_explore_snapshotted::<E, F>(&meta, &config, &out, &check)
+                execute_explore_snapshotted::<E, F>(&meta, &config, &corpus_traces, &out, &check)
             }
         }
         other => dispatch_common::<E, F>(other, &meta, &check),
@@ -771,7 +822,7 @@ fn parse_explore_config(
     seed: u64,
     episodes: u64,
     max_steps: usize,
-    branches: usize,
+    branches: Option<usize>,
     branch_steps: usize,
     wave_size: usize,
     max_cells: usize,
@@ -779,11 +830,18 @@ fn parse_explore_config(
     max_hold: usize,
     swarm: bool,
     fault_bits: u64,
+    max_duration_ms: Option<u64>,
+    stop_on_fail: bool,
     workers: usize,
 ) -> Result<ExploreConfig, i32> {
+    let resolved_branches = branches.unwrap_or(if max_duration_ms.is_some() {
+        1_000_000
+    } else {
+        128
+    });
     if episodes == 0
         || max_steps == 0
-        || branches == 0
+        || resolved_branches == 0
         || branch_steps == 0
         || wave_size == 0
         || max_cells == 0
@@ -798,7 +856,7 @@ fn parse_explore_config(
         seed_start: seed,
         seed_count: episodes,
         max_steps_per_episode: max_steps,
-        branches,
+        branches: resolved_branches,
         branch_steps,
         wave_size,
         max_cells,
@@ -806,6 +864,8 @@ fn parse_explore_config(
         max_hold_steps: max_hold,
         swarm,
         fault_bits,
+        max_duration_ms,
+        stop_on_fail,
         workers,
     })
 }
@@ -849,6 +909,9 @@ where
             no_swarm,
             fault_bits,
             no_snapshots: _,
+            duration,
+            stop_on_fail,
+            corpus,
             out,
             workers,
         } => {
@@ -864,12 +927,18 @@ where
                 max_hold,
                 !no_swarm,
                 fault_bits,
+                duration,
+                stop_on_fail,
                 workers,
             ) {
                 Ok(cfg) => cfg,
                 Err(code) => return code,
             };
-            execute_explore::<E, F>(meta, &config, &out, check)
+            let corpus_traces = match load_corpus_traces::<E::Action>(meta, &corpus) {
+                Ok(traces) => traces,
+                Err(code) => return code,
+            };
+            execute_explore::<E, F>(meta, &config, &corpus_traces, &out, check)
         }
         Command::Replay {
             trace,
@@ -960,9 +1029,90 @@ where
     finalize_run::<E, F>(meta, &config, out_dir, report, check)
 }
 
+fn collect_trace_files(path: &Path) -> Result<Vec<PathBuf>, i32> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.is_dir() {
+        eprintln!(
+            "runner error: trace path does not exist: {}",
+            path.display()
+        );
+        return Err(exit_code::RUNNER_ERROR);
+    }
+    let scan_dir = if path.join("traces").is_dir() && path.join("summary.json").is_file() {
+        path.join("traces")
+    } else {
+        path.to_path_buf()
+    };
+    let entries = match fs::read_dir(&scan_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "runner error: failed to read directory {}: {err}",
+                scan_dir.display()
+            );
+            return Err(exit_code::RUNNER_ERROR);
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!(
+                    "runner error: failed reading entry in {}: {err}",
+                    scan_dir.display()
+                );
+                return Err(exit_code::RUNNER_ERROR);
+            }
+        };
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name == "manifest.json" || name == "summary.json" {
+            continue;
+        }
+        files.push(p);
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn load_corpus_traces<A: DeserializeOwned>(
+    meta: &AdapterMeta,
+    paths: &[PathBuf],
+) -> Result<Vec<CorpusTrace<A>>, i32> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all_files = Vec::new();
+    for path in paths {
+        all_files.extend(collect_trace_files(path)?);
+    }
+    all_files.sort();
+    all_files.dedup();
+
+    let mut traces = Vec::with_capacity(all_files.len());
+    for file in all_files {
+        let saved: SavedTrace<A> = load_saved_trace(meta, &file)?;
+        traces.push(CorpusTrace {
+            seed: saved.seed,
+            fault_mask: saved.fault_mask,
+            actions: saved.actions,
+        });
+    }
+    Ok(traces)
+}
+
 fn execute_explore<E, F>(
     meta: &AdapterMeta,
     config: &ExploreConfig,
+    corpus: &[CorpusTrace<E::Action>],
     out_dir: &Path,
     check: &F,
 ) -> i32
@@ -971,19 +1121,22 @@ where
     E::Action: Serialize + DeserializeOwned + PartialEq + Send,
     F: Fn(&E, &mut Assertions) + Sync,
 {
-    let report = match explore::<E, _>(config, |env, assertions| check(env, assertions)) {
-        Ok(report) => report,
-        Err(err) => {
-            eprintln!("DIVERGENCE: {err}");
-            return exit_code::REPLAY_DIVERGENCE;
-        }
-    };
+    let report =
+        match explore_with_corpus::<E, _>(config, corpus, |env, assertions| check(env, assertions))
+        {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("DIVERGENCE: {err}");
+                return exit_code::REPLAY_DIVERGENCE;
+            }
+        };
     finalize_explore::<E, F>(meta, config, out_dir, report, check)
 }
 
 fn execute_explore_snapshotted<E, F>(
     meta: &AdapterMeta,
     config: &ExploreConfig,
+    corpus: &[CorpusTrace<E::Action>],
     out_dir: &Path,
     check: &F,
 ) -> i32
@@ -992,8 +1145,9 @@ where
     E::Action: Serialize + DeserializeOwned + PartialEq + Send,
     F: Fn(&E, &mut Assertions) + Sync,
 {
-    let report = match explore_snapshotted::<E, _>(config, |env, assertions| check(env, assertions))
-    {
+    let report = match explore_snapshotted_with_corpus::<E, _>(config, corpus, |env, assertions| {
+        check(env, assertions)
+    }) {
         Ok(report) => report,
         Err(
             err @ (ExploreError::IllegalPrefixAction { .. }
@@ -1258,6 +1412,10 @@ where
         total_steps: report.total_steps,
         replayed_steps: report.replayed_steps,
         snapshot_restores: report.snapshot_restores,
+        elapsed_ms: report.elapsed_ms,
+        corpus_traces: report.corpus.traces_loaded,
+        corpus_cells_seeded: report.corpus.cells_seeded,
+        corpus_truncated: report.corpus.truncated_traces,
         cells_discovered: report.cells.len(),
         frontier,
     };
@@ -1697,14 +1855,21 @@ fn print_run_result(
 ) -> i32 {
     if let Some(exp) = exploration {
         println!(
-            "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores)",
+            "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {}ms)",
             exp.waves_run,
             exp.branches_run,
             exp.cells_discovered,
             exp.total_steps,
             exp.replayed_steps,
-            exp.snapshot_restores
+            exp.snapshot_restores,
+            exp.elapsed_ms
         );
+        if exp.corpus_traces > 0 {
+            println!(
+                "CORPUS: loaded {} trace(s), seeded {} cell(s) ({} truncated)",
+                exp.corpus_traces, exp.corpus_cells_seeded, exp.corpus_truncated
+            );
+        }
     }
     if let Some(first) = findings.first() {
         let trace_path = out_dir.join(&first.trace_file);
@@ -1788,6 +1953,65 @@ fn load_saved_trace<A: DeserializeOwned>(
 }
 
 fn execute_replay<E, F>(
+    meta: &AdapterMeta,
+    trace_path: &Path,
+    minimize: bool,
+    max_minimize_attempts: usize,
+    check: &F,
+) -> i32
+where
+    E: Environment,
+    E::Action: Serialize + DeserializeOwned + PartialEq,
+    F: Fn(&E, &mut Assertions),
+{
+    if trace_path.is_dir() {
+        let files = match collect_trace_files(trace_path) {
+            Ok(files) => files,
+            Err(code) => return code,
+        };
+        if files.is_empty() {
+            eprintln!(
+                "runner error: no trace .json files found in {}",
+                trace_path.display()
+            );
+            return exit_code::RUNNER_ERROR;
+        }
+        let mut passed = 0_usize;
+        let mut failed = 0_usize;
+        let mut diverged = 0_usize;
+        let mut errors = 0_usize;
+        for file in &files {
+            match execute_replay_single::<E, F>(meta, file, minimize, max_minimize_attempts, check)
+            {
+                exit_code::PASS => passed += 1,
+                exit_code::ASSERTION_FAILED => failed += 1,
+                exit_code::REPLAY_DIVERGENCE => diverged += 1,
+                _ => errors += 1,
+            }
+        }
+        println!(
+            "BATCH REPLAY: {} trace(s) ({} pass, {} fail, {} diverged, {} error)",
+            files.len(),
+            passed,
+            failed,
+            diverged,
+            errors
+        );
+        return if errors > 0 {
+            exit_code::RUNNER_ERROR
+        } else if diverged > 0 {
+            exit_code::REPLAY_DIVERGENCE
+        } else if failed > 0 {
+            exit_code::ASSERTION_FAILED
+        } else {
+            exit_code::PASS
+        };
+    }
+
+    execute_replay_single::<E, F>(meta, trace_path, minimize, max_minimize_attempts, check)
+}
+
+fn execute_replay_single<E, F>(
     meta: &AdapterMeta,
     trace_path: &Path,
     minimize: bool,

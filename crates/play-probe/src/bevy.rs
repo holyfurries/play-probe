@@ -30,6 +30,14 @@ pub trait BevyGame: Sized {
         Self::build(seed)
     }
 
+    /// Optional in-place reset for reusing an already-built headless Bevy `App`
+    /// across episodes or exploration branches without rebuilding plugins and
+    /// schedules. Return `true` if `app` was reset in place, or `false` (default)
+    /// to fall back to [`BevyGame::build_with_faults`].
+    fn reset_app(&mut self, _app: &mut App, _seed: u64, _fault_mask: u64) -> bool {
+        false
+    }
+
     /// Append the legal actions for the current world state into `out`.
     fn legal_actions(&self, world: &World, out: &mut Vec<Self::Action>);
 
@@ -152,6 +160,12 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
     fn from_seed_with_faults(seed: u64, fault_mask: u64) -> Self {
         let (game, app) = G::build_with_faults(seed, fault_mask);
         Self { game, app }
+    }
+
+    fn reset(&mut self, seed: u64, fault_mask: u64) {
+        if !self.game.reset_app(&mut self.app, seed, fault_mask) {
+            *self = Self::from_seed_with_faults(seed, fault_mask);
+        }
     }
 
     fn legal_actions(&self, out: &mut Vec<Self::Action>) {

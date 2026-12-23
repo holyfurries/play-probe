@@ -96,6 +96,12 @@ impl<E: Families> Environment for Swarm<E> {
             },
         )
     }
+    fn reset(&mut self, seed: u64, fault_mask: u64) {
+        self.inner.reset(seed, fault_mask);
+        self.seed = seed;
+        self.step = 0;
+        self.mask = self.schedule.mask(seed, 0);
+    }
     fn legal_actions(&self, out: &mut Vec<Self::Action>) {
         let start = out.len();
         self.inner.legal_actions(out);

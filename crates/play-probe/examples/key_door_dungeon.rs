@@ -70,7 +70,7 @@ struct DungeonState {
     fault_mask: u64,
 }
 
-fn build_dungeon_app(seed: u64, fault_mask: u64) -> App {
+fn initial_dungeon_state(seed: u64, fault_mask: u64) -> DungeonState {
     let mut rng = SeedRng::new(seed);
     let start_x = 2 + rng.next_usize(3) as i32; // 2, 3, or 4
     let boss_hp = if (fault_mask & FAULT_IRON_BOSS) != 0 {
@@ -78,9 +78,7 @@ fn build_dungeon_app(seed: u64, fault_mask: u64) -> App {
     } else {
         3
     };
-
-    let mut app = App::new();
-    app.insert_resource(DungeonState {
+    DungeonState {
         player_x: start_x,
         has_key: false,
         gate_open: false,
@@ -88,7 +86,12 @@ fn build_dungeon_app(seed: u64, fault_mask: u64) -> App {
         bypassed_live_boss: false,
         ticks: 0,
         fault_mask,
-    });
+    }
+}
+
+fn build_dungeon_app(seed: u64, fault_mask: u64) -> App {
+    let mut app = App::new();
+    app.insert_resource(initial_dungeon_state(seed, fault_mask));
     app.insert_resource(PendingAction::default());
     app.add_systems(FixedUpdate, step_dungeon);
     app
@@ -160,6 +163,12 @@ impl BevyGame for KeyDoorDungeonProbe {
 
     fn build_with_faults(seed: u64, fault_mask: u64) -> (Self, App) {
         (Self, build_dungeon_app(seed, fault_mask))
+    }
+
+    fn reset_app(&mut self, app: &mut App, seed: u64, fault_mask: u64) -> bool {
+        *app.world_mut().resource_mut::<DungeonState>() = initial_dungeon_state(seed, fault_mask);
+        app.world_mut().resource_mut::<PendingAction>().0 = None;
+        true
     }
 
     fn legal_actions(&self, world: &World, out: &mut Vec<Self::Action>) {

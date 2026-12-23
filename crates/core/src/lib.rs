@@ -47,6 +47,13 @@ pub trait Environment: Sized {
     fn from_seed_with_faults(seed: u64, _fault_mask: u64) -> Self {
         Self::from_seed(seed)
     }
+    /// Reset this environment in place to `(seed, fault_mask)`.
+    /// Defaults to rebuilding via `from_seed_with_faults`, while heavy
+    /// simulators (such as a multi-plugin Bevy `App`) can override this to
+    /// reset world state in place without reconstructing plugins and schedules.
+    fn reset(&mut self, seed: u64, fault_mask: u64) {
+        *self = Self::from_seed_with_faults(seed, fault_mask);
+    }
     fn legal_actions(&self, out: &mut Vec<Self::Action>);
     fn step(&mut self, action: &Self::Action);
     fn is_terminal(&self) -> bool;

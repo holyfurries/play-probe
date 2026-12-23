@@ -388,6 +388,7 @@ fn explore_is_deterministic_and_worker_count_independent(tc: TestCase) {
         swarm: true,
         fault_bits: 0,
         workers: 1,
+        ..ExploreConfig::default()
     };
 
     let check = |env: &BranchEnv, a: &mut play_probe_core::Assertions| {
@@ -539,6 +540,7 @@ fn explore_solves_non_monotonic_quest_and_detects_prefix_divergence() {
             swarm: true,
             fault_bits: 0,
             workers: 2,
+            ..ExploreConfig::default()
         },
         |env, a| {
             a.always("no_deep_bug", !env.bug_hit);
@@ -603,6 +605,7 @@ fn explore_solves_non_monotonic_quest_and_detects_prefix_divergence() {
             swarm: true,
             fault_bits: 0,
             workers: 1,
+            ..ExploreConfig::default()
         },
         |_, _| {},
     )
@@ -646,6 +649,7 @@ fn explore_snapshotted_matches_prefix_replay_with_zero_replayed_steps(tc: TestCa
         swarm: true,
         fault_bits: 0,
         workers: 2,
+        ..ExploreConfig::default()
     };
 
     let check = |env: &BranchEnv, a: &mut play_probe_core::Assertions| {
@@ -751,6 +755,7 @@ fn explore_detects_buggy_snapshot_and_samples_faults_and_swarm_families() {
             swarm: false,
             fault_bits: 0,
             workers: 1,
+            ..ExploreConfig::default()
         },
         |_, _| {},
     )
@@ -829,6 +834,7 @@ fn explore_detects_buggy_snapshot_and_samples_faults_and_swarm_families() {
             swarm: true,
             fault_bits: 0b11,
             workers: 2,
+            ..ExploreConfig::default()
         },
         |env, a| {
             a.always("no_fault_bug", !env.fault_bug);
@@ -844,4 +850,106 @@ fn explore_detects_buggy_snapshot_and_samples_faults_and_swarm_families() {
     // Fault-free witness is preferred over fault-injected witness.
     let witness = &report.milestone_witnesses["used_rare_action"];
     assert_eq!(witness.fault_mask, 0);
+}
+
+#[test]
+fn corpus_resumption_truncates_illegal_suffix_and_honors_stop_on_fail_and_duration() {
+    use play_probe_policies::explore::{
+        CorpusTrace, ExploreConfig, explore_snapshotted_with_corpus, verify_reset_equivalence,
+    };
+
+    verify_reset_equivalence::<BranchEnv>(
+        1,
+        &[DeltaAction(1), DeltaAction(0)],
+        3,
+        0,
+        &[DeltaAction(2), DeltaAction(2)],
+    )
+    .unwrap();
+
+    // Seed with a valid 2-step prefix followed by an illegal action (DeltaAction(99)).
+    let corpus = [CorpusTrace {
+        seed: 2,
+        fault_mask: 0,
+        actions: vec![DeltaAction(1), DeltaAction(1), DeltaAction(99)],
+    }];
+
+    let report = explore_snapshotted_with_corpus::<BranchEnv, _>(
+        &ExploreConfig {
+            seed_start: 0,
+            seed_count: 2,
+            max_steps_per_episode: 5,
+            branches: 16,
+            branch_steps: 3,
+            wave_size: 4,
+            max_cells: 16,
+            checkpoint_interval: 2,
+            max_hold_steps: 2,
+            workers: 2,
+            ..ExploreConfig::default()
+        },
+        &corpus,
+        |env, a| {
+            a.always("steps_bounded", env.steps <= 5);
+            a.sometimes("reached_two", env.value >= 2);
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.corpus.traces_loaded, 1);
+    assert_eq!(report.corpus.truncated_traces, 1);
+    assert_eq!(report.corpus.steps_replayed, 2);
+    assert!(report.corpus.cells_seeded >= 1);
+    assert!(report.milestone_witnesses.contains_key("reached_two"));
+    assert!(report.snapshot_restores > 0);
+
+    // stop_on_fail stops cleanly after the first failing wave instead of running all 64 branches.
+    let early = explore_snapshotted_with_corpus::<BranchEnv, _>(
+        &ExploreConfig {
+            seed_start: 0,
+            seed_count: 2,
+            max_steps_per_episode: 5,
+            branches: 64,
+            branch_steps: 3,
+            wave_size: 4,
+            max_cells: 16,
+            checkpoint_interval: 2,
+            max_hold_steps: 2,
+            stop_on_fail: true,
+            workers: 1,
+            ..ExploreConfig::default()
+        },
+        &corpus,
+        |env, a| {
+            a.always("never_reach_two", env.value < 2);
+        },
+    )
+    .unwrap();
+    assert_eq!(early.waves_run, 0);
+    assert!(!early.failing_traces.is_empty());
+
+    // Time-budgeted explore runs at least 1 deterministic wave and stops cleanly.
+    let timed = explore_snapshotted_with_corpus::<BranchEnv, _>(
+        &ExploreConfig {
+            seed_start: 0,
+            seed_count: 2,
+            max_steps_per_episode: 5,
+            branches: 100_000,
+            branch_steps: 3,
+            wave_size: 8,
+            max_cells: 16,
+            checkpoint_interval: 2,
+            max_hold_steps: 2,
+            max_duration_ms: Some(5),
+            workers: 1,
+            ..ExploreConfig::default()
+        },
+        &[],
+        |env, a| {
+            a.always("steps_bounded", env.steps <= 5);
+        },
+    )
+    .unwrap();
+    assert!(timed.waves_run >= 1);
+    assert!(timed.branches_run < 100_000);
 }

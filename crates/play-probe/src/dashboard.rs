@@ -366,16 +366,23 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
         } else {
             0.0
         };
-        let stats_line = format!(
-            "{} waves · {} branches · {} cells · {} new steps · {} replayed ({:.1}%) · {} snapshot restores",
+        let mut stats_line = format!(
+            "{} waves · {} branches · {} cells · {} new steps · {} replayed ({:.1}%) · {} snapshot restores · {}ms",
             exp.waves_run,
             exp.branches_run,
             exp.cells_discovered,
             exp.total_steps,
             exp.replayed_steps,
             replay_pct,
-            exp.snapshot_restores
+            exp.snapshot_restores,
+            exp.elapsed_ms
         );
+        if exp.corpus_traces > 0 {
+            stats_line.push_str(&format!(
+                " · corpus: {} traces ({} cells seeded, {} truncated)",
+                exp.corpus_traces, exp.corpus_cells_seeded, exp.corpus_truncated
+            ));
+        }
         let rows: Vec<_> = exp
             .frontier
             .iter()
