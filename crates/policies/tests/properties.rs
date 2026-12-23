@@ -385,6 +385,8 @@ fn explore_is_deterministic_and_worker_count_independent(tc: TestCase) {
         max_cells: 16,
         checkpoint_interval: 2,
         max_hold_steps,
+        swarm: true,
+        fault_bits: 0,
         workers: 1,
     };
 
@@ -534,6 +536,8 @@ fn explore_solves_non_monotonic_quest_and_detects_prefix_divergence() {
             max_cells: 64,
             checkpoint_interval: 4,
             max_hold_steps: 8,
+            swarm: true,
+            fault_bits: 0,
             workers: 2,
         },
         |env, a| {
@@ -550,6 +554,8 @@ fn explore_solves_non_monotonic_quest_and_detects_prefix_divergence() {
     assert!(report.milestone_witnesses.contains_key("entered_room_2"));
     assert!(!report.failing_traces.is_empty());
     assert!(report.replayed_steps > 0);
+    // Branch budget stops must classify as Timeout, never spurious NoActions.
+    assert_eq!(report.count(play_probe_core::Outcome::NoActions), 0);
 
     // Adversarial: a non-deterministic environment must trigger PrefixDiverged cleanly.
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -594,10 +600,248 @@ fn explore_solves_non_monotonic_quest_and_detects_prefix_divergence() {
             max_cells: 8,
             checkpoint_interval: 2,
             max_hold_steps: 2,
+            swarm: true,
+            fault_bits: 0,
             workers: 1,
         },
         |_, _| {},
     )
     .unwrap_err();
     assert!(matches!(err, ExploreError::PrefixDiverged { .. }));
+}
+
+impl play_probe_core::Snapshot for BranchEnv {
+    type State = Self;
+
+    fn save_snapshot(&self) -> Self::State {
+        self.clone()
+    }
+
+    fn restore_snapshot(&mut self, state: &Self::State) {
+        *self = state.clone();
+    }
+}
+
+#[hegel::test]
+fn explore_snapshotted_matches_prefix_replay_with_zero_replayed_steps(tc: TestCase) {
+    use play_probe_policies::explore::{
+        ExploreConfig, explore, explore_snapshotted, verify_snapshot_roundtrip,
+    };
+
+    let seed_start = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let seed_count = tc.draw(gs::integers::<u64>().min_value(1).max_value(4));
+    let branches = tc.draw(gs::integers::<usize>().min_value(8).max_value(20));
+    let wave_size = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
+
+    let config = ExploreConfig {
+        seed_start,
+        seed_count,
+        max_steps_per_episode: 5,
+        branches,
+        branch_steps: 3,
+        wave_size,
+        max_cells: 16,
+        checkpoint_interval: 2,
+        max_hold_steps: 4,
+        swarm: true,
+        fault_bits: 0,
+        workers: 2,
+    };
+
+    let check = |env: &BranchEnv, a: &mut play_probe_core::Assertions| {
+        a.always("steps_bounded", env.steps <= 5);
+        a.sometimes("positive_value", env.value > 0);
+        a.event("high_value", env.value >= 2);
+    };
+
+    let replayed = explore::<BranchEnv, _>(&config, check).unwrap();
+    let snapshotted = explore_snapshotted::<BranchEnv, _>(&config, check).unwrap();
+
+    assert_eq!(snapshotted.replayed_steps, 0);
+    assert!(snapshotted.snapshot_restores > 0);
+    assert_eq!(replayed.total_steps, snapshotted.total_steps);
+    assert_eq!(
+        replayed.score_mean.to_bits(),
+        snapshotted.score_mean.to_bits()
+    );
+    assert_eq!(replayed.cells.len(), snapshotted.cells.len());
+    assert_eq!(
+        replayed.milestone_witnesses.len(),
+        snapshotted.milestone_witnesses.len()
+    );
+
+    for (a, b) in replayed.cells.iter().zip(&snapshotted.cells) {
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.seed, b.seed);
+        assert_eq!(a.actions, b.actions);
+        assert_eq!(a.state_hash, b.state_hash);
+        assert_eq!(a.first_hits, b.first_hits);
+        assert_eq!(a.events, b.events);
+        let mid = a.actions.len() / 2;
+        verify_snapshot_roundtrip::<BranchEnv>(a.seed, a.fault_mask, &a.actions, mid).unwrap();
+    }
+    for (a, b) in replayed.episodes.iter().zip(&snapshotted.episodes) {
+        assert_eq!(a.trace.actions, b.trace.actions);
+        assert_eq!(a.final_hash, b.final_hash);
+        assert_eq!(a.reached, b.reached);
+        assert_eq!(a.first_hits, b.first_hits);
+        assert_eq!(a.events, b.events);
+    }
+}
+
+#[test]
+fn explore_detects_buggy_snapshot_and_samples_faults_and_swarm_families() {
+    use play_probe_core::Snapshot;
+    use play_probe_policies::explore::{ExploreConfig, ExploreError, explore, explore_snapshotted};
+
+    // 1. Buggy snapshot omits a field -> SnapshotDiverged caught immediately.
+    #[derive(Clone, Debug)]
+    struct BuggySnapEnv {
+        steps: usize,
+        secret: u64,
+    }
+    impl Environment for BuggySnapEnv {
+        type Action = u8;
+        fn from_seed(seed: u64) -> Self {
+            Self {
+                steps: 0,
+                secret: seed,
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<u8>) {
+            out.push(0);
+        }
+        fn step(&mut self, _: &u8) {
+            self.steps += 1;
+            self.secret = self.secret.wrapping_add(17);
+        }
+        fn is_terminal(&self) -> bool {
+            self.steps >= 10
+        }
+        fn score(&self) -> f64 {
+            self.steps as f64
+        }
+        fn state_hash(&self) -> u64 {
+            (self.secret << 8) ^ (self.steps as u64)
+        }
+    }
+    impl Snapshot for BuggySnapEnv {
+        type State = usize;
+        fn save_snapshot(&self) -> usize {
+            self.steps
+        }
+        fn restore_snapshot(&mut self, &steps: &usize) {
+            // Deliberate bug: forgets to restore `self.secret`!
+            self.steps = steps;
+            self.secret = 0xbad;
+        }
+    }
+
+    let err = explore_snapshotted::<BuggySnapEnv, _>(
+        &ExploreConfig {
+            seed_start: 1,
+            seed_count: 1,
+            max_steps_per_episode: 10,
+            branches: 8,
+            branch_steps: 4,
+            wave_size: 2,
+            max_cells: 8,
+            checkpoint_interval: 2,
+            max_hold_steps: 1,
+            swarm: false,
+            fault_bits: 0,
+            workers: 1,
+        },
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExploreError::SnapshotDiverged { .. }));
+
+    // 2. Fault-bit sampling explores both fault-free (0) and fault-injected (!= 0) roots,
+    //    and Swarm action_family filters optional families cleanly.
+    #[derive(Clone, Debug)]
+    struct FaultSwarmEnv {
+        fault_mask: u64,
+        steps: usize,
+        saw_rare_action: bool,
+        fault_bug: bool,
+    }
+    impl Environment for FaultSwarmEnv {
+        type Action = u8;
+        fn from_seed(seed: u64) -> Self {
+            Self::from_seed_with_faults(seed, 0)
+        }
+        fn from_seed_with_faults(_seed: u64, fault_mask: u64) -> Self {
+            Self {
+                fault_mask,
+                steps: 0,
+                saw_rare_action: false,
+                fault_bug: false,
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<u8>) {
+            // 0 = mandatory, 1..=8 = noisy family bit 0, 9 = rare family bit 1
+            for a in 0..=9 {
+                out.push(a);
+            }
+        }
+        fn action_family(&self, action: &u8) -> u64 {
+            match *action {
+                0 => 0,
+                1..=8 => 1 << 0,
+                _ => 1 << 1,
+            }
+        }
+        fn step(&mut self, action: &u8) {
+            self.steps += 1;
+            if *action == 9 {
+                self.saw_rare_action = true;
+                if (self.fault_mask & 1) != 0 {
+                    self.fault_bug = true;
+                }
+            }
+        }
+        fn is_terminal(&self) -> bool {
+            self.steps >= 12 || self.fault_bug
+        }
+        fn score(&self) -> f64 {
+            f64::from(u8::from(self.saw_rare_action))
+        }
+        fn state_hash(&self) -> u64 {
+            (self.fault_mask << 16)
+                ^ ((self.steps as u64) << 2)
+                ^ u64::from(self.saw_rare_action)
+                ^ (u64::from(self.fault_bug) << 1)
+        }
+    }
+
+    let report = explore::<FaultSwarmEnv, _>(
+        &ExploreConfig {
+            seed_start: 0,
+            seed_count: 4,
+            max_steps_per_episode: 12,
+            branches: 48,
+            branch_steps: 6,
+            wave_size: 8,
+            max_cells: 32,
+            checkpoint_interval: 3,
+            max_hold_steps: 2,
+            swarm: true,
+            fault_bits: 0b11,
+            workers: 2,
+        },
+        |env, a| {
+            a.always("no_fault_bug", !env.fault_bug);
+            a.sometimes("used_rare_action", env.saw_rare_action);
+            a.event("rare_action_event", env.saw_rare_action);
+        },
+    )
+    .unwrap();
+
+    assert!(report.episodes.iter().any(|e| e.fault_mask == 0));
+    assert!(report.episodes.iter().any(|e| e.fault_mask != 0));
+    assert!(!report.failing_traces.is_empty());
+    // Fault-free witness is preferred over fault-injected witness.
+    let witness = &report.milestone_witnesses["used_rare_action"];
+    assert_eq!(witness.fault_mask, 0);
 }

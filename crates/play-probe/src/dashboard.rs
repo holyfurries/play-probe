@@ -4,7 +4,7 @@
 //! Strictly read-only, scoped to the selected run root, and never executes
 //! commands from the browser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -14,7 +14,9 @@ use play_probe_core::PropertyKind;
 use rstml_ssr::{TrustedHtml, html};
 use serde_json::Value;
 
-use crate::cli::{EpisodeSummary, Manifest, SavedTrace, Summary, WitnessSummary};
+use crate::cli::{
+    EpisodeSummary, FaultFilter, Manifest, QueryFilter, SavedTrace, Summary, WitnessSummary,
+};
 
 /// HTTP response produced by [`handle_request`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,14 +53,15 @@ impl Response {
 }
 
 #[derive(Default)]
-struct EpisodeFilter {
+struct FormFilter {
     has: String,
     without: String,
     outcome: String,
     reason: String,
+    faults: String,
 }
 
-impl EpisodeFilter {
+impl FormFilter {
     fn from_query(query: &str) -> Self {
         let mut filter = Self::default();
         for pair in query.split('&') {
@@ -73,6 +76,7 @@ impl EpisodeFilter {
                 "without" => filter.without = value,
                 "outcome" => filter.outcome = value,
                 "reason" => filter.reason = value,
+                "faults" => filter.faults = value,
                 _ => {}
             }
         }
@@ -84,36 +88,23 @@ impl EpisodeFilter {
             || !self.without.is_empty()
             || !self.outcome.is_empty()
             || !self.reason.is_empty()
+            || (!self.faults.is_empty() && !self.faults.eq_ignore_ascii_case("any"))
     }
 
-    fn matches(&self, ep: &EpisodeSummary) -> bool {
-        if !self.has.is_empty() && !episode_has_tag(ep, &self.has) {
-            return false;
+    fn to_query_filter(&self) -> QueryFilter {
+        let faults = match self.faults.to_ascii_lowercase().as_str() {
+            "none" => FaultFilter::None,
+            "active" => FaultFilter::Active,
+            _ => FaultFilter::Any,
+        };
+        QueryFilter {
+            has: (!self.has.is_empty()).then(|| self.has.clone()),
+            without: (!self.without.is_empty()).then(|| self.without.clone()),
+            outcome: (!self.outcome.is_empty()).then(|| self.outcome.clone()),
+            reason: (!self.reason.is_empty()).then(|| self.reason.clone()),
+            faults,
         }
-        if !self.without.is_empty() && episode_has_tag(ep, &self.without) {
-            return false;
-        }
-        if !self.outcome.is_empty() {
-            let outcome_label = format!("{:?}", ep.outcome);
-            if !outcome_label.eq_ignore_ascii_case(&self.outcome) {
-                return false;
-            }
-        }
-        if !self.reason.is_empty() {
-            let reason = ep.reason.as_deref().unwrap_or("");
-            if !reason
-                .to_ascii_lowercase()
-                .contains(&self.reason.to_ascii_lowercase())
-            {
-                return false;
-            }
-        }
-        true
     }
-}
-
-fn episode_has_tag(ep: &EpisodeSummary, tag: &str) -> bool {
-    ep.reached.iter().any(|name| name == tag) || ep.failures.iter().any(|name| name == tag)
 }
 
 fn decode_query_component(input: &str) -> String {
@@ -142,6 +133,18 @@ fn decode_query_component(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
 }
 
 fn hex_val(byte: u8) -> Option<u8> {
@@ -223,7 +226,7 @@ pub fn handle_request_with_baseline(
 ) -> Response {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/" {
-        let filter = EpisodeFilter::from_query(query);
+        let filter = FormFilter::from_query(query);
         return render_overview(root, baseline, &filter);
     }
     if let Some(file) = path.strip_prefix("/trace/") {
@@ -264,7 +267,7 @@ fn trace_href(trace_file: &str) -> String {
     format!("/trace/{file_name}")
 }
 
-fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFilter) -> Response {
+fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter) -> Response {
     let manifest: Manifest = match fs::read_to_string(root.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -330,7 +333,14 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
             let checks = format!("{} pass / {} fail", p.passed_count, p.failed_count);
             let witness_cell = if let Some(w) = witness_by_marker.get(p.name.as_str()) {
                 let href = trace_href(&w.trace_file);
-                let label = format!("seed {} @ step {}", w.seed, w.step);
+                let label = if w.fault_mask != 0 {
+                    format!(
+                        "seed {} @ step {} (faults {:#x})",
+                        w.seed, w.step, w.fault_mask
+                    )
+                } else {
+                    format!("seed {} @ step {}", w.seed, w.step)
+                };
                 html! { <a href={href}>{label}</a> }
             } else {
                 html! { "—" }
@@ -357,13 +367,14 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
             0.0
         };
         let stats_line = format!(
-            "{} waves · {} branches · {} cells · {} new steps · {} replayed ({:.1}%)",
+            "{} waves · {} branches · {} cells · {} new steps · {} replayed ({:.1}%) · {} snapshot restores",
             exp.waves_run,
             exp.branches_run,
             exp.cells_discovered,
             exp.total_steps,
             exp.replayed_steps,
-            replay_pct
+            replay_pct,
+            exp.snapshot_restores
         );
         let rows: Vec<_> = exp
             .frontier
@@ -371,6 +382,11 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
             .take(16)
             .map(|cell| {
                 let score_str = format!("{:.2}", cell.score);
+                let faults_str = if cell.fault_mask == 0 {
+                    "0".to_owned()
+                } else {
+                    format!("{:#x}", cell.fault_mask)
+                };
                 let progress_str = if cell.selections > 0 {
                     let pct = (cell.discoveries as f64) * 100.0 / (cell.selections as f64);
                     format!("{}/{} ({:.0}%)", cell.discoveries, cell.selections, pct)
@@ -392,6 +408,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                     <tr>
                         <td><code>{&cell.cell_id}</code></td>
                         <td>{cell.seed}</td>
+                        <td><code>{faults_str}</code></td>
                         <td>{cell.step}</td>
                         <td>{score_str}</td>
                         <td>{cell.visits}</td>
@@ -412,6 +429,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                         <tr>
                             <th>"Cell"</th>
                             <th>"Seed"</th>
+                            <th>"Faults"</th>
                             <th>"Step"</th>
                             <th>"Score"</th>
                             <th>"Visits"</th>
@@ -427,7 +445,120 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
         }
     });
 
-    // 3. Action coverage table
+    // 3. Diagnostic observability events (non-failing telemetry)
+    let events_section = (!summary.events.is_empty()).then(|| {
+        let rows: Vec<_> = summary
+            .events
+            .iter()
+            .map(|ev| {
+                let coverage = if summary.episodes_run > 0 {
+                    let pct = (ev.runs_hit as f64) * 100.0 / (summary.episodes_run as f64);
+                    format!("{}/{} ({:.1}%)", ev.runs_hit, summary.episodes_run, pct)
+                } else {
+                    "0/0 (0.0%)".to_owned()
+                };
+                let step_span = format!("{}..={}", ev.first_step, ev.last_step);
+                let href = format!("/?has={}", encode_query_component(&ev.name));
+                html! {
+                    <tr>
+                        <td><code>{&ev.name}</code></td>
+                        <td>{coverage}</td>
+                        <td>{ev.count}</td>
+                        <td><code>{step_span}</code></td>
+                        <td><a href={href}>"Filter runs"</a></td>
+                    </tr>
+                }
+            })
+            .collect();
+        html! {
+            <section>
+                <h2>"Observability Events (non-failing)"</h2>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>"Event"</th>
+                            <th>"Run Coverage"</th>
+                            <th>"Total Hits"</th>
+                            <th>"Step Span"</th>
+                            <th>"Query"</th>
+                        </tr>
+                    </thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </section>
+        }
+    });
+
+    // 4. Automatic Failure-Cause Correlation Clues
+    let correlations_section = (!summary.correlations.is_empty()).then(|| {
+        let blocks: Vec<_> = summary
+            .correlations
+            .iter()
+            .map(|corr| {
+                let headline = format!(
+                    "{}/{} failing runs · fault-free {} · fault-injected {}",
+                    corr.failing_runs,
+                    corr.total_runs,
+                    corr.fault_free_failures,
+                    corr.fault_injected_failures
+                );
+                let clue_rows: Vec<_> = corr
+                    .clues
+                    .iter()
+                    .map(|c| {
+                        let recall_str = format!("{:.0}%", c.recall * 100.0);
+                        let lift_str = format!("{:.2}x", c.lift);
+                        let fail_without_tag = format!(
+                            "/?has={}&without={}",
+                            encode_query_component(&corr.failure),
+                            encode_query_component(&c.tag)
+                        );
+                        let tag_without_fail = format!(
+                            "/?has={}&without={}",
+                            encode_query_component(&c.tag),
+                            encode_query_component(&corr.failure)
+                        );
+                        html! {
+                            <tr>
+                                <td><code>{&c.tag}</code></td>
+                                <td>{recall_str}</td>
+                                <td><code>{lift_str}</code></td>
+                                <td>{c.both}</td>
+                                <td><a href={fail_without_tag}>{c.failure_only}</a></td>
+                                <td><a href={tag_without_fail}>{c.tag_only}</a></td>
+                            </tr>
+                        }
+                    })
+                    .collect();
+                html! {
+                    <div class="corr-block">
+                        <h3>"Failure: " <code>{&corr.failure}</code> " " <span class="meta">{headline}</span></h3>
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>"Correlated Tag"</th>
+                                    <th>"Recall P(tag|fail)"</th>
+                                    <th>"Lift"</th>
+                                    <th>"Both"</th>
+                                    <th>"Fail without tag"</th>
+                                    <th>"Tag without fail"</th>
+                                </tr>
+                            </thead>
+                            <tbody>{clue_rows}</tbody>
+                        </table>
+                    </div>
+                }
+            })
+            .collect();
+        html! {
+            <section>
+                <h2>"Failure-Cause Correlation Clues"</h2>
+                {blocks}
+            </section>
+        }
+    });
+
+    // 5. Action coverage table
     let total_actions: usize = summary.action_counts.iter().map(|(_, c)| *c).sum();
     let action_rows: Vec<_> = summary
         .action_counts
@@ -460,53 +591,15 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
         })
         .collect();
 
-    // 4. Matched-seed A/B diff section (when --baseline is provided)
-    let ab_section = baseline.map(|base| {
-        let base_scores: BTreeMap<u64, f64> =
-            base.episodes.iter().map(|e| (e.seed, e.score)).collect();
-        let mut matched = 0_usize;
-        let mut sum_a = 0.0;
-        let mut sum_b = 0.0;
-        let mut b_wins = 0_usize;
-        let mut a_wins = 0_usize;
-        let mut ties = 0_usize;
-        for ep in &summary.episodes {
-            if let Some(&sa) = base_scores.get(&ep.seed) {
-                matched += 1;
-                sum_a += sa;
-                sum_b += ep.score;
-                let d = ep.score - sa;
-                if d > f64::EPSILON {
-                    b_wins += 1;
-                } else if d < -f64::EPSILON {
-                    a_wins += 1;
-                } else {
-                    ties += 1;
-                }
-            }
-        }
-        let (ma, mb, delta) = if matched > 0 {
-            let n = matched as f64;
-            (sum_a / n, sum_b / n, (sum_b - sum_a) / n)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let line = format!(
-            "{matched} matched seeds · mean {delta:+.2} ({ma:.2} -> {mb:.2}) · W/L/T {b_wins}/{a_wins}/{ties}"
-        );
-        html! {
-            <section>
-                <h2>"Matched-Seed A/B Comparison (vs baseline)"</h2>
-                <p class="summary"><code>{line}</code></p>
-            </section>
-        }
-    });
+    // 6. Matched-seed + Property/Event/Archive A/B diff section (when --baseline is provided)
+    let ab_section = baseline.map(|base| render_ab_section(&base, &summary));
 
-    // 5. Pre-observability filtered episode table
+    // 7. Pre-observability filtered episode table
+    let query_filter = filter.to_query_filter();
     let matched_episodes: Vec<&EpisodeSummary> = summary
         .episodes
         .iter()
-        .filter(|ep| filter.matches(ep))
+        .filter(|ep| query_filter.matches(ep))
         .collect();
     let match_pct = if !summary.episodes.is_empty() {
         (matched_episodes.len() as f64) * 100.0 / (summary.episodes.len() as f64)
@@ -514,7 +607,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
         0.0
     };
     let match_summary = format!(
-        "Showing {} of {} matching episodes ({:.1}% of {} total)",
+        "Showing {} of {} matching runs ({:.1}% of {} total)",
         matched_episodes.len().min(32),
         matched_episodes.len(),
         match_pct,
@@ -525,6 +618,11 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
         .take(32)
         .map(|ep| {
             let outcome = format!("{:?}", ep.outcome);
+            let faults_str = if ep.fault_mask == 0 {
+                "0".to_owned()
+            } else {
+                format!("{:#x}", ep.fault_mask)
+            };
             let reason = ep.reason.as_deref().unwrap_or("—").to_owned();
             let score = format!("{:.2}", ep.score);
             let reached = if !ep.first_hits.is_empty() {
@@ -538,6 +636,15 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
             } else {
                 ep.reached.join(", ")
             };
+            let events = if ep.events.is_empty() {
+                "—".to_owned()
+            } else {
+                ep.events
+                    .iter()
+                    .map(|(k, step)| format!("{k}@{step}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let metrics = if ep.metrics.is_empty() {
                 "—".to_owned()
             } else {
@@ -550,11 +657,13 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
             html! {
                 <tr>
                     <td>{ep.seed}</td>
+                    <td><code>{faults_str}</code></td>
                     <td><code>{outcome}</code></td>
                     <td><code>{reason}</code></td>
                     <td>{ep.steps}</td>
                     <td>{score}</td>
                     <td><code>{reached}</code></td>
+                    <td><code>{events}</code></td>
                     <td><code>{metrics}</code></td>
                 </tr>
             }
@@ -575,9 +684,15 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                 let replay_cmd = format!("play-probe replay {}/{}", root_display, f.trace_file);
                 let href = trace_href(&f.trace_file);
                 let assertions_text = f.failed_assertions.join(", ");
+                let faults_str = if f.fault_mask == 0 {
+                    "0".to_owned()
+                } else {
+                    format!("{:#x}", f.fault_mask)
+                };
                 html! {
                     <tr>
                         <td>{f.seed}</td>
+                        <td><code>{faults_str}</code></td>
                         <td>{f.first_failing_step}</td>
                         <td><code>{assertions_text}</code></td>
                         <td><code>{replay_cmd}</code></td>
@@ -591,6 +706,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                 <thead>
                     <tr>
                         <th>"Seed"</th>
+                        <th>"Faults"</th>
                         <th>"First Failing Step"</th>
                         <th>"Failed Assertions"</th>
                         <th>"Replay Command"</th>
@@ -647,10 +763,12 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                         <tbody>{prop_rows}</tbody>
                     </table>
                 </section>
+                {events_section}
                 <section>
                     <h2>"Findings"</h2>
                     {findings_section}
                 </section>
+                {correlations_section}
                 <section>
                     <h2>"Action Coverage (" {total_actions} " total)"</h2>
                     <table>
@@ -668,10 +786,11 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                 <section>
                     <h2>"Pre-Observability Episode Query"</h2>
                     <form method="GET" action="/" class="query-form">
-                        <label>"Has " <input type="text" name="has" value={&filter.has} placeholder="marker or failure" /></label>
+                        <label>"Has " <input type="text" name="has" value={&filter.has} placeholder="marker, event, fault:bit_0" /></label>
                         <label>"Without " <input type="text" name="without" value={&filter.without} placeholder="marker or failure" /></label>
                         <label>"Outcome " <input type="text" name="outcome" value={&filter.outcome} placeholder="Win / Loss / Timeout" /></label>
                         <label>"Reason " <input type="text" name="reason" value={&filter.reason} placeholder="substring" /></label>
+                        <label>"Faults " <input type="text" name="faults" value={&filter.faults} placeholder="any / none / active" /></label>
                         <button type="submit">"Filter"</button>
                         {reset_link}
                     </form>
@@ -680,11 +799,13 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
                         <thead>
                             <tr>
                                 <th>"Seed"</th>
+                                <th>"Faults"</th>
                                 <th>"Outcome"</th>
                                 <th>"Reason"</th>
                                 <th>"Steps"</th>
                                 <th>"Score"</th>
                                 <th>"Reached (@step)"</th>
+                                <th>"Events (@step)"</th>
                                 <th>"Metrics"</th>
                             </tr>
                         </thead>
@@ -698,6 +819,186 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &EpisodeFil
     match rendered {
         Ok(markup) => Response::html(200, markup.into_string()),
         Err(err) => Response::text(500, format!("render error: {err}")),
+    }
+}
+
+fn render_ab_section(base: &Summary, cur: &Summary) -> rstml_ssr::RenderResult<rstml_ssr::Markup> {
+    let base_scores: BTreeMap<u64, f64> = base.episodes.iter().map(|e| (e.seed, e.score)).collect();
+    let mut matched = 0_usize;
+    let mut sum_a = 0.0;
+    let mut sum_b = 0.0;
+    let mut b_wins = 0_usize;
+    let mut a_wins = 0_usize;
+    let mut ties = 0_usize;
+    for ep in &cur.episodes {
+        if let Some(&sa) = base_scores.get(&ep.seed) {
+            matched += 1;
+            sum_a += sa;
+            sum_b += ep.score;
+            let d = ep.score - sa;
+            if d > f64::EPSILON {
+                b_wins += 1;
+            } else if d < -f64::EPSILON {
+                a_wins += 1;
+            } else {
+                ties += 1;
+            }
+        }
+    }
+    let (ma, mb, delta) = if matched > 0 {
+        let n = matched as f64;
+        (sum_a / n, sum_b / n, (sum_b - sum_a) / n)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let mut headline = format!(
+        "{matched} matched seeds · mean {delta:+.2} ({ma:.2} -> {mb:.2}) · W/L/T {b_wins}/{a_wins}/{ties}"
+    );
+    if let (Some(be), Some(ce)) = (&base.exploration, &cur.exploration) {
+        headline.push_str(&format!(
+            " · archive cells {} -> {}",
+            be.cells_discovered, ce.cells_discovered
+        ));
+    }
+
+    let base_props: BTreeMap<&str, (PropertyKind, bool, f64)> = base
+        .properties
+        .iter()
+        .map(|p| {
+            let pct = if base.episodes_run > 0 {
+                (p.seeds_hit as f64) * 100.0 / (base.episodes_run as f64)
+            } else {
+                0.0
+            };
+            (p.name.as_str(), (p.kind, p.satisfied, pct))
+        })
+        .collect();
+    let cur_props: BTreeMap<&str, (PropertyKind, bool, f64)> = cur
+        .properties
+        .iter()
+        .map(|p| {
+            let pct = if cur.episodes_run > 0 {
+                (p.seeds_hit as f64) * 100.0 / (cur.episodes_run as f64)
+            } else {
+                0.0
+            };
+            (p.name.as_str(), (p.kind, p.satisfied, pct))
+        })
+        .collect();
+
+    let all_prop_names: BTreeSet<&str> =
+        base_props.keys().chain(cur_props.keys()).copied().collect();
+
+    let mut diff_rows = Vec::new();
+    for name in all_prop_names {
+        let b = base_props.get(name).copied();
+        let c = cur_props.get(name).copied();
+        let (kind_str, status_change, rate_change) = match (b, c) {
+            (Some((k, bs, bp)), Some((_, cs, cp))) => {
+                let ks = match k {
+                    PropertyKind::Always => "always",
+                    PropertyKind::Sometimes => "sometimes",
+                };
+                let sc = match (bs, cs) {
+                    (true, true) => "PASS -> PASS",
+                    (false, false) => "FAIL -> FAIL",
+                    (true, false) => "REGRESSED (PASS -> FAIL)",
+                    (false, true) => "IMPROVED (FAIL -> PASS)",
+                };
+                (ks, sc, format!("{bp:.1}% -> {cp:.1}% ({:+.1}%)", cp - bp))
+            }
+            (None, Some((k, cs, cp))) => {
+                let ks = match k {
+                    PropertyKind::Always => "always",
+                    PropertyKind::Sometimes => "sometimes",
+                };
+                let sc = if cs { "NEW (PASS)" } else { "NEW (FAIL)" };
+                (ks, sc, format!("— -> {cp:.1}%"))
+            }
+            (Some((k, _, bp)), None) => {
+                let ks = match k {
+                    PropertyKind::Always => "always",
+                    PropertyKind::Sometimes => "sometimes",
+                };
+                (ks, "REMOVED", format!("{bp:.1}% -> —"))
+            }
+            (None, None) => continue,
+        };
+        diff_rows.push(html! {
+            <tr>
+                <td><code>{kind_str}</code></td>
+                <td><code>{name}</code></td>
+                <td><code>{status_change}</code></td>
+                <td><code>{rate_change}</code></td>
+            </tr>
+        });
+    }
+
+    let base_events: BTreeMap<&str, f64> = base
+        .events
+        .iter()
+        .map(|ev| {
+            let pct = if base.episodes_run > 0 {
+                (ev.runs_hit as f64) * 100.0 / (base.episodes_run as f64)
+            } else {
+                0.0
+            };
+            (ev.name.as_str(), pct)
+        })
+        .collect();
+    let cur_events: BTreeMap<&str, f64> = cur
+        .events
+        .iter()
+        .map(|ev| {
+            let pct = if cur.episodes_run > 0 {
+                (ev.runs_hit as f64) * 100.0 / (cur.episodes_run as f64)
+            } else {
+                0.0
+            };
+            (ev.name.as_str(), pct)
+        })
+        .collect();
+    let all_event_names: BTreeSet<&str> = base_events
+        .keys()
+        .chain(cur_events.keys())
+        .copied()
+        .collect();
+    for name in all_event_names {
+        let bp = base_events.get(name).copied().unwrap_or(0.0);
+        let cp = cur_events.get(name).copied().unwrap_or(0.0);
+        let rate_change = format!("{bp:.1}% -> {cp:.1}% ({:+.1}%)", cp - bp);
+        diff_rows.push(html! {
+            <tr>
+                <td><code>"event"</code></td>
+                <td><code>{name}</code></td>
+                <td><code>"TELEMETRY"</code></td>
+                <td><code>{rate_change}</code></td>
+            </tr>
+        });
+    }
+
+    let diff_table = (!diff_rows.is_empty()).then(|| {
+        html! {
+            <table>
+                <thead>
+                    <tr>
+                        <th>"Kind"</th>
+                        <th>"Name"</th>
+                        <th>"Status"</th>
+                        <th>"Coverage Shift"</th>
+                    </tr>
+                </thead>
+                <tbody>{diff_rows}</tbody>
+            </table>
+        }
+    });
+
+    html! {
+        <section>
+            <h2>"Matched-Seed & Pre-Observability A/B Comparison (vs baseline)"</h2>
+            <p class="summary"><code>{headline}</code></p>
+            {diff_table}
+        </section>
     }
 }
 
@@ -723,6 +1024,7 @@ fn render_trace(root: &Path, filename: &str) -> Response {
     let inspect_cmd = format!("play-probe inspect {} --at {inspect_step}", path.display());
     let raw_href = format!("/raw/{filename}");
     let hash_hex = format!("{:#018x}", trace.final_hash);
+    let faults_hex = format!("{:#x}", trace.fault_mask);
     let step_text = trace
         .first_failing_step
         .map_or_else(|| "none".to_owned(), |s| s.to_string());
@@ -755,6 +1057,7 @@ fn render_trace(root: &Path, filename: &str) -> Response {
                 <p class="meta">
                     {&trace.game_name} " v" {&trace.game_version}
                     " · adapter v" {&trace.adapter_version}
+                    " · faults: " <code>{faults_hex}</code>
                     " · first failing step: " {step_text}
                     " · hash: " <code>{hash_hex}</code>
                 </p>
@@ -785,13 +1088,14 @@ fn serve_raw_trace(root: &Path, filename: &str) -> Response {
 }
 
 const BASE_CSS: &str = "
-body { font-family: system-ui, sans-serif; max-width: 1080px; margin: 2rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
+body { font-family: system-ui, sans-serif; max-width: 1120px; margin: 2rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
 .meta { color: #555; font-size: 0.9rem; }
 .summary { display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: center; padding: 0.75rem 1rem; background: #f4f4f5; border-radius: 6px; margin: 1rem 0; }
 .badge { color: #fff; font-weight: 700; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.85rem; }
 .badge-pass { background: #15803d; }
 .badge-fail { background: #b91c1c; }
 .badge-warn { background: #b45309; }
+.corr-block { margin: 1rem 0; }
 .query-form { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; padding: 0.75rem 1rem; background: #f4f4f5; border-radius: 6px; margin: 0.75rem 0; }
 .query-form label { font-size: 0.85rem; color: #333; }
 .query-form input { margin-left: 0.25rem; padding: 0.25rem 0.45rem; border: 1px solid #d4d4d8; border-radius: 4px; font-size: 0.85rem; }

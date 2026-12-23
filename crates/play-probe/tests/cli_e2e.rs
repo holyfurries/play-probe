@@ -8,8 +8,10 @@ use bevy::app::{App, FixedUpdate};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::ResMut;
 use bevy::ecs::world::World;
-use play_probe::bevy::{BevyEnv, BevyGame};
-use play_probe::cli::{AdapterMeta, SavedTrace, Summary, exit_code, run_cli_from};
+use play_probe::bevy::{BevyEnv, BevyGame, BevySnapshotGame};
+use play_probe::cli::{
+    AdapterMeta, SavedTrace, Summary, exit_code, run_cli_from, run_snapshot_cli_from,
+};
 use play_probe::{Assertions, SeedRng};
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +29,7 @@ enum Command {
 #[derive(Resource, Default)]
 struct PendingCommand(Option<Command>);
 
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 struct RoomState {
     player_x: i32,
     door_open: bool,
@@ -126,6 +128,7 @@ impl<const FIXED: bool> BevyGame for DoorGame<FIXED> {
         let room = world.resource::<RoomState>();
         assertions.always("never_cross_closed_door", !room.crossed_closed_door);
         assertions.sometimes("opened_door", room.door_open);
+        assertions.event("near_closed_door", !room.door_open && room.player_x == 2);
     }
 
     fn state_hash(&self, world: &World) -> u64 {
@@ -141,6 +144,19 @@ impl<const FIXED: bool> BevyGame for DoorGame<FIXED> {
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
         h
+    }
+}
+
+impl<const FIXED: bool> BevySnapshotGame for DoorGame<FIXED> {
+    type Snapshot = RoomState;
+
+    fn save_snapshot(&self, world: &World) -> Self::Snapshot {
+        world.resource::<RoomState>().clone()
+    }
+
+    fn restore_snapshot(&mut self, world: &mut World, snapshot: &Self::Snapshot) {
+        *world.resource_mut::<RoomState>() = snapshot.clone();
+        world.resource_mut::<PendingCommand>().0 = None;
     }
 }
 
@@ -344,5 +360,106 @@ fn explore_emits_witnesses_frontier_and_supports_time_travel_inspect() {
     );
     assert_eq!(bad_at, exit_code::RUNNER_ERROR);
 
+    // Offline pre-observability query over the saved summary.
+    let query_code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "query",
+            "--root",
+            out_str,
+            "--has",
+            "near_closed_door",
+            "--without",
+            "never_cross_closed_door",
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(query_code, exit_code::PASS);
+
+    assert!(!summary.events.is_empty());
+    assert!(summary.events.iter().any(|e| e.name == "near_closed_door"));
+    let corr = summary
+        .correlations
+        .iter()
+        .find(|c| c.failure == "never_cross_closed_door")
+        .expect("failure correlation must be computed");
+    assert!(corr.clues.iter().any(|c| c.tag == "near_closed_door"));
+
     let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn snapshot_cli_uses_zero_replay_restores_and_supports_no_snapshots_flag() {
+    let snap_dir = temp_out_dir("snap-on");
+    let nosnap_dir = temp_out_dir("snap-off");
+
+    let code_snap = run_snapshot_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "20",
+            "--branches",
+            "32",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--workers",
+            "2",
+            "--out",
+            snap_dir.to_str().unwrap(),
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(code_snap, exit_code::ASSERTION_FAILED);
+    let snap_summary: Summary =
+        serde_json::from_str(&fs::read_to_string(snap_dir.join("summary.json")).unwrap()).unwrap();
+    let snap_exp = snap_summary.exploration.unwrap();
+    assert_eq!(snap_exp.replayed_steps, 0);
+    assert!(snap_exp.snapshot_restores > 0);
+
+    let code_nosnap = run_snapshot_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "20",
+            "--branches",
+            "32",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--workers",
+            "2",
+            "--no-snapshots",
+            "--out",
+            nosnap_dir.to_str().unwrap(),
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(code_nosnap, exit_code::ASSERTION_FAILED);
+    let nosnap_summary: Summary =
+        serde_json::from_str(&fs::read_to_string(nosnap_dir.join("summary.json")).unwrap())
+            .unwrap();
+    let nosnap_exp = nosnap_summary.exploration.unwrap();
+    assert!(nosnap_exp.replayed_steps > 0);
+    assert_eq!(nosnap_exp.snapshot_restores, 0);
+    assert_eq!(snap_exp.total_steps, nosnap_exp.total_steps);
+    assert_eq!(snap_exp.cells_discovered, nosnap_exp.cells_discovered);
+
+    let _ = fs::remove_dir_all(&snap_dir);
+    let _ = fs::remove_dir_all(&nosnap_dir);
 }

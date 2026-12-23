@@ -34,9 +34,69 @@ struct WrapperCli {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().and_then(|s| s.to_str()) == Some("query") {
+        let mut root = std::path::PathBuf::from("play-probe-out");
+        let mut filter = play_probe::cli::QueryFilter::default();
+        let mut limit = 16_usize;
+        let mut i = 1;
+        while i < raw_args.len() {
+            match raw_args[i].to_str() {
+                Some("--root") if i + 1 < raw_args.len() => {
+                    root = std::path::PathBuf::from(&raw_args[i + 1]);
+                    i += 2;
+                }
+                Some("--has") if i + 1 < raw_args.len() => {
+                    filter.has = raw_args[i + 1].to_str().map(str::to_owned);
+                    i += 2;
+                }
+                Some("--without") if i + 1 < raw_args.len() => {
+                    filter.without = raw_args[i + 1].to_str().map(str::to_owned);
+                    i += 2;
+                }
+                Some("--outcome") if i + 1 < raw_args.len() => {
+                    filter.outcome = raw_args[i + 1].to_str().map(str::to_owned);
+                    i += 2;
+                }
+                Some("--reason") if i + 1 < raw_args.len() => {
+                    filter.reason = raw_args[i + 1].to_str().map(str::to_owned);
+                    i += 2;
+                }
+                Some("--faults") if i + 1 < raw_args.len() => {
+                    filter.faults = match raw_args[i + 1]
+                        .to_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "any" => play_probe::cli::FaultFilter::Any,
+                        "none" => play_probe::cli::FaultFilter::None,
+                        "active" => play_probe::cli::FaultFilter::Active,
+                        _ => {
+                            eprintln!("runner error: --faults must be any, none, or active");
+                            return ExitCode::from(exit_code::RUNNER_ERROR as u8);
+                        }
+                    };
+                    i += 2;
+                }
+                Some("--limit") if i + 1 < raw_args.len() => {
+                    match raw_args[i + 1].to_str().and_then(|s| s.parse().ok()) {
+                        Some(n) => limit = n,
+                        None => {
+                            eprintln!("runner error: invalid --limit");
+                            return ExitCode::from(exit_code::RUNNER_ERROR as u8);
+                        }
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        return ExitCode::from(play_probe::cli::run_query_dir(&root, &filter, limit) as u8);
+    }
+
     #[cfg(feature = "dashboard")]
     {
-        let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
         if raw_args.first().and_then(|s| s.to_str()) == Some("dashboard") {
             let mut root = std::path::PathBuf::from("play-probe-out");
             let mut baseline: Option<std::path::PathBuf> = None;

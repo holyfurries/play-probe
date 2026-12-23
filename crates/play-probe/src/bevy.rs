@@ -25,6 +25,11 @@ pub trait BevyGame: Sized {
     /// Build a fresh adapter state and seeded headless Bevy [`App`] on the current thread.
     fn build(seed: u64) -> (Self, App);
 
+    /// Optional fault-injection constructor. Zero means normal fault-free execution.
+    fn build_with_faults(seed: u64, _fault_mask: u64) -> (Self, App) {
+        Self::build(seed)
+    }
+
     /// Append the legal actions for the current world state into `out`.
     fn legal_actions(&self, world: &World, out: &mut Vec<Self::Action>);
 
@@ -91,6 +96,12 @@ pub trait BevyGame: Sized {
     fn coverage_cell(&self, _world: &World) -> Option<u64> {
         None
     }
+
+    /// Optional Swarm action-family bitset for `action`. Zero marks a mandatory
+    /// action that is never masked out during exploration.
+    fn action_family(&self, _world: &World, _action: &Self::Action) -> u64 {
+        0
+    }
 }
 
 /// [`Environment`] adapter that owns a single headless Bevy [`App`] and its
@@ -138,6 +149,11 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
         Self { game, app }
     }
 
+    fn from_seed_with_faults(seed: u64, fault_mask: u64) -> Self {
+        let (game, app) = G::build_with_faults(seed, fault_mask);
+        Self { game, app }
+    }
+
     fn legal_actions(&self, out: &mut Vec<Self::Action>) {
         self.game.legal_actions(self.app.world(), out);
     }
@@ -172,6 +188,35 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
 
     fn coverage_cell(&self) -> Option<u64> {
         self.game.coverage_cell(self.app.world())
+    }
+
+    fn action_family(&self, action: &Self::Action) -> u64 {
+        self.game.action_family(self.app.world(), action)
+    }
+}
+
+/// Optional fast in-memory snapshot/restore extension for a [`BevyGame`].
+///
+/// Implement this alongside [`BevyGame`] so `BevyEnv<Self>` automatically
+/// implements [`play_probe_core::Snapshot`], letting `explore` rewind to
+/// archived cells in O(1) without rebuilding the Bevy `App` or replaying
+/// long action prefixes from tick 0.
+pub trait BevySnapshotGame: BevyGame {
+    type Snapshot: Clone + Send + 'static;
+
+    fn save_snapshot(&self, world: &World) -> Self::Snapshot;
+    fn restore_snapshot(&mut self, world: &mut World, snapshot: &Self::Snapshot);
+}
+
+impl<G: BevySnapshotGame> play_probe_core::Snapshot for BevyEnv<G> {
+    type State = G::Snapshot;
+
+    fn save_snapshot(&self) -> Self::State {
+        self.game.save_snapshot(self.app.world())
+    }
+
+    fn restore_snapshot(&mut self, state: &Self::State) {
+        self.game.restore_snapshot(self.app.world_mut(), state);
     }
 }
 

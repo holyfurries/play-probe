@@ -1,17 +1,19 @@
 //! Antithesis-style parallel archive-and-branch exploration.
 //!
 //! Runs deterministic waves of exploration branches across CPU workers. Each
-//! branch either starts fresh from a seed or rewinds to an archived frontier
-//! cell (verified by `state_hash`) and explores forward with temporally
-//! coherent random bursts. Every step evaluates `always` and `sometimes`
-//! assertions, indexing shortest milestone witnesses and preserving diverse
-//! non-terminal frontier cells.
+//! branch either starts fresh from a seed (optionally with fault-injection bits
+//! enabled) or rewinds to an archived frontier cell via deterministic prefix
+//! replay or an optional in-memory [`Snapshot`], then explores forward with
+//! Swarm action-family masking and temporally coherent sticky random bursts.
+//! Every step evaluates `always` invariants, `sometimes` milestones, and
+//! non-failing `event` telemetry.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use play_probe_core::swarm::{Mix, Schedule};
 use play_probe_core::{
-    Assertions, Environment, Episode, Outcome, Policy, PropertyKind, SeedRng, Trace,
+    Assertions, Environment, Episode, Outcome, Policy, PropertyKind, SeedRng, Snapshot, Trace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +26,12 @@ pub enum ExploreError {
         step: usize,
     },
     PrefixDiverged {
+        seed: u64,
+        step: usize,
+        expected_hash: u64,
+        actual_hash: u64,
+    },
+    SnapshotDiverged {
         seed: u64,
         step: usize,
         expected_hash: u64,
@@ -49,11 +57,24 @@ impl fmt::Display for ExploreError {
                 f,
                 "prefix replay diverged on seed {seed} at step {step}: {actual_hash:#018x} != {expected_hash:#018x}"
             ),
+            Self::SnapshotDiverged {
+                seed,
+                step,
+                expected_hash,
+                actual_hash,
+            } => write!(
+                f,
+                "snapshot restore diverged on seed {seed} at step {step}: {actual_hash:#018x} != {expected_hash:#018x}"
+            ),
         }
     }
 }
 
 impl std::error::Error for ExploreError {}
+
+fn default_true() -> bool {
+    true
+}
 
 /// Bounded configuration for parallel archive-and-branch exploration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +94,12 @@ pub struct ExploreConfig {
     pub checkpoint_interval: usize,
     /// Upper bound on sticky action burst length (`1` = pure uniform random).
     pub max_hold_steps: usize,
+    /// Enable Swarm action-family masking on environments that return nonzero `action_family` bits.
+    #[serde(default = "default_true")]
+    pub swarm: bool,
+    /// Bitset of deterministic fault-injection flags to sample across roots (`0` = fault-free only).
+    #[serde(default)]
+    pub fault_bits: u64,
     /// Worker threads per wave (`1` runs serially; results are worker-count independent).
     pub workers: usize,
 }
@@ -89,6 +116,8 @@ impl Default for ExploreConfig {
             max_cells: 256,
             checkpoint_interval: 4,
             max_hold_steps: 8,
+            swarm: true,
+            fault_bits: 0,
             workers: 1,
         }
     }
@@ -114,18 +143,20 @@ impl ExploreConfig {
     }
 }
 
-/// Coarse archive bucket combining an adapter state cell (or quantized score)
-/// with the set of `sometimes` milestones reached along the prefix.
+/// Coarse archive bucket combining an adapter state cell (or quantized score),
+/// reached `sometimes` milestones, and active fault-injection bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CellKey {
     pub state_cell: u64,
     pub reached_hash: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
 }
 
 impl CellKey {
     pub fn cell_id(self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        for part in [self.state_cell, self.reached_hash] {
+        for part in [self.state_cell, self.reached_hash, self.fault_mask] {
             for byte in part.to_le_bytes() {
                 h ^= u64::from(byte);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -141,10 +172,16 @@ pub struct ArchiveCell<A> {
     pub key: CellKey,
     pub cell_id: u64,
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub step: usize,
     pub score: f64,
     pub state_hash: u64,
     pub reached: Vec<String>,
+    #[serde(default)]
+    pub first_hits: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub events: BTreeMap<String, usize>,
     pub actions: Vec<A>,
     pub visits: u64,
     pub selections: u64,
@@ -157,6 +194,8 @@ pub struct ArchiveCell<A> {
 pub struct MilestoneWitness<A> {
     pub marker: String,
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub step: usize,
     pub score: f64,
     pub state_hash: u64,
@@ -170,6 +209,8 @@ pub struct ExploreReport<A> {
     pub branches_run: usize,
     pub total_steps: u64,
     pub replayed_steps: u64,
+    #[serde(default)]
+    pub snapshot_restores: u64,
     pub assertions: Assertions,
     pub episodes: Vec<Episode<A>>,
     pub cells: Vec<ArchiveCell<A>>,
@@ -200,38 +241,81 @@ impl<A> ExploreReport<A> {
     }
 }
 
-#[derive(Clone)]
-struct BranchTask<A> {
+trait RewindOps<E: Environment>: Sync {
+    type Snap: Clone + Send + 'static;
+
+    fn capture(&self, env: &E) -> Option<Self::Snap>;
+    fn restore(&self, env: &mut E, snap: &Self::Snap);
+}
+
+struct PrefixOnly;
+
+impl<E: Environment> RewindOps<E> for PrefixOnly {
+    type Snap = ();
+
+    fn capture(&self, _env: &E) -> Option<()> {
+        None
+    }
+
+    fn restore(&self, _env: &mut E, _snap: &()) {}
+}
+
+struct SnapshotFastPath;
+
+impl<E: Snapshot> RewindOps<E> for SnapshotFastPath {
+    type Snap = E::State;
+
+    fn capture(&self, env: &E) -> Option<E::State> {
+        Some(env.save_snapshot())
+    }
+
+    fn restore(&self, env: &mut E, snap: &E::State) {
+        env.restore_snapshot(snap);
+    }
+}
+
+struct BranchTask<A, S> {
     branch_index: usize,
     seed: u64,
+    fault_mask: u64,
     parent_key: Option<CellKey>,
     prefix_actions: Vec<A>,
     prefix_hash: u64,
+    prefix_first_hits: BTreeMap<String, usize>,
+    prefix_events: BTreeMap<String, usize>,
+    prefix_snapshot: Option<S>,
     hold_steps_max: usize,
+    swarm_mask: u64,
 }
 
-struct CandidateCell<A> {
+struct CandidateCell<A, S> {
     key: CellKey,
     seed: u64,
+    fault_mask: u64,
     step: usize,
     score: f64,
     state_hash: u64,
     reached: Vec<String>,
+    first_hits: BTreeMap<String, usize>,
+    events: BTreeMap<String, usize>,
     actions: Vec<A>,
+    snapshot: Option<S>,
 }
 
-struct BranchResult<A> {
+struct BranchResult<A, S> {
     parent_key: Option<CellKey>,
     episode: Episode<A>,
     assertions: Assertions,
-    candidates: Vec<CandidateCell<A>>,
+    candidates: Vec<CandidateCell<A, S>>,
     witnesses: Vec<MilestoneWitness<A>>,
     new_steps: u64,
     replayed_steps: u64,
+    used_snapshot: bool,
 }
 
-/// Run deterministic parallel archive-and-branch exploration using a portfolio
-/// of sticky random burst generators up to `config.max_hold_steps`.
+/// Run deterministic parallel archive-and-branch exploration using prefix replay
+/// and a portfolio of sticky random burst generators (plus Swarm action-family
+/// masking and fault-bit sampling when configured).
 pub fn explore<E, F>(
     config: &ExploreConfig,
     check: F,
@@ -241,14 +325,16 @@ where
     E::Action: PartialEq + Send,
     F: Fn(&E, &mut Assertions) + Sync,
 {
-    explore_with(config, E::from_seed, StickyRandomPolicy::new, check)
+    explore_with(
+        config,
+        E::from_seed_with_faults,
+        StickyRandomPolicy::new,
+        check,
+    )
 }
 
 /// Run deterministic parallel archive-and-branch exploration with a custom
-/// scenario initializer (such as `Swarm::new`) and suffix policy factory.
-///
-/// The `policy_factory` receives each branch's sampled `hold_steps_max` hint
-/// from the wave's leaky hold portfolio.
+/// scenario initializer (`(seed, fault_mask) -> E`) and suffix policy factory.
 pub fn explore_with<E, P, S, PF, F>(
     config: &ExploreConfig,
     start: S,
@@ -259,7 +345,132 @@ where
     E: Environment,
     E::Action: PartialEq + Send,
     P: Policy<E>,
-    S: Fn(u64) -> E + Sync,
+    S: Fn(u64, u64) -> E + Sync,
+    PF: Fn(usize) -> P + Sync,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    run_explore_loop(config, &PrefixOnly, &start, &policy_factory, &check)
+}
+
+/// Run deterministic parallel archive-and-branch exploration accelerated by
+/// in-memory [`Snapshot`] capture and O(1) restore.
+///
+/// Snapshot restores are checked against each cell's recorded `state_hash`,
+/// returning [`ExploreError::SnapshotDiverged`] if an adapter's snapshot fails
+/// to restore faithfully.
+pub fn explore_snapshotted<E, F>(
+    config: &ExploreConfig,
+    check: F,
+) -> Result<ExploreReport<E::Action>, ExploreError>
+where
+    E: Snapshot,
+    E::Action: PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    explore_snapshotted_with(
+        config,
+        E::from_seed_with_faults,
+        StickyRandomPolicy::new,
+        check,
+    )
+}
+
+/// Snapshot-accelerated exploration with a custom initializer and suffix policy.
+pub fn explore_snapshotted_with<E, P, S, PF, F>(
+    config: &ExploreConfig,
+    start: S,
+    policy_factory: PF,
+    check: F,
+) -> Result<ExploreReport<E::Action>, ExploreError>
+where
+    E: Snapshot,
+    E::Action: PartialEq + Send,
+    P: Policy<E>,
+    S: Fn(u64, u64) -> E + Sync,
+    PF: Fn(usize) -> P + Sync,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    run_explore_loop(config, &SnapshotFastPath, &start, &policy_factory, &check)
+}
+
+/// Verify that saving a snapshot at `snapshot_step`, restoring it onto a fresh
+/// environment with the same `(seed, fault_mask)`, and executing the remaining
+/// actions yields the exact same `state_hash`, `score`, and `is_terminal` as
+/// stepping directly from step zero.
+pub fn verify_snapshot_roundtrip<E: Snapshot>(
+    seed: u64,
+    fault_mask: u64,
+    actions: &[E::Action],
+    snapshot_step: usize,
+) -> Result<(), ExploreError> {
+    assert!(
+        snapshot_step <= actions.len(),
+        "snapshot_step must not exceed actions.len()"
+    );
+    let mut direct = E::from_seed_with_faults(seed, fault_mask);
+    let mut saved = None;
+    let mut saved_hash = 0_u64;
+    for (idx, action) in actions.iter().enumerate() {
+        if idx == snapshot_step {
+            saved = Some(direct.save_snapshot());
+            saved_hash = direct.state_hash();
+        }
+        if direct.is_terminal() {
+            break;
+        }
+        direct.step(action);
+    }
+    let snapshot = saved.unwrap_or_else(|| {
+        saved_hash = direct.state_hash();
+        direct.save_snapshot()
+    });
+
+    let mut restored = E::from_seed_with_faults(seed, fault_mask);
+    restored.restore_snapshot(&snapshot);
+    if saved_hash != 0 && restored.state_hash() != saved_hash {
+        return Err(ExploreError::SnapshotDiverged {
+            seed,
+            step: snapshot_step,
+            expected_hash: saved_hash,
+            actual_hash: restored.state_hash(),
+        });
+    }
+    for action in &actions[snapshot_step..] {
+        if restored.is_terminal() {
+            break;
+        }
+        restored.step(action);
+    }
+
+    let expected_hash = direct.state_hash();
+    let actual_hash = restored.state_hash();
+    if (expected_hash != 0 && actual_hash != expected_hash)
+        || restored.score().to_bits() != direct.score().to_bits()
+        || restored.is_terminal() != direct.is_terminal()
+    {
+        return Err(ExploreError::SnapshotDiverged {
+            seed,
+            step: actions.len(),
+            expected_hash,
+            actual_hash,
+        });
+    }
+    Ok(())
+}
+
+fn run_explore_loop<E, P, R, S, PF, F>(
+    config: &ExploreConfig,
+    rewind: &R,
+    start: &S,
+    policy_factory: &PF,
+    check: &F,
+) -> Result<ExploreReport<E::Action>, ExploreError>
+where
+    E: Environment,
+    E::Action: PartialEq + Send,
+    P: Policy<E>,
+    R: RewindOps<E>,
+    S: Fn(u64, u64) -> E + Sync,
     PF: Fn(usize) -> P + Sync,
     F: Fn(&E, &mut Assertions) + Sync,
 {
@@ -267,12 +478,14 @@ where
 
     let hold_portfolio = build_hold_portfolio(config.max_hold_steps);
     let mut archive: BTreeMap<CellKey, ArchiveCell<E::Action>> = BTreeMap::new();
+    let mut snapshots: BTreeMap<CellKey, R::Snap> = BTreeMap::new();
     let mut milestone_witnesses: BTreeMap<String, MilestoneWitness<E::Action>> = BTreeMap::new();
     let mut merged_assertions = Assertions::default();
     let mut episodes = Vec::with_capacity(config.branches);
     let mut failing_traces = Vec::new();
     let mut total_steps = 0_u64;
     let mut replayed_steps = 0_u64;
+    let mut snapshot_restores = 0_u64;
     let mut score_min = f64::INFINITY;
     let mut score_max = f64::NEG_INFINITY;
     let mut score_sum = 0.0_f64;
@@ -286,13 +499,21 @@ where
 
         for slot in 0..wave_count {
             let branch_index = completed_branches + slot;
-            let mut plan_rng = SeedRng::new(
-                config
-                    .seed_start
-                    .wrapping_add((branch_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                    ^ 0x517c_c1b7_2722_0a95,
-            );
+            let plan_seed = config
+                .seed_start
+                .wrapping_add((branch_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ 0x517c_c1b7_2722_0a95;
+            let mut plan_rng = SeedRng::new(plan_seed);
             let hold_steps_max = hold_portfolio[plan_rng.next_usize(hold_portfolio.len())];
+            let swarm_mask = if !config.swarm || branch_index.is_multiple_of(4) {
+                u64::MAX
+            } else {
+                Schedule {
+                    mix: Mix::Meta,
+                    period: None,
+                }
+                .mask(plan_seed, 0)
+            };
 
             let parent_key = if branch_index.is_multiple_of(4) {
                 None
@@ -307,35 +528,49 @@ where
                     BranchTask {
                         branch_index,
                         seed: cell.seed,
+                        fault_mask: cell.fault_mask,
                         parent_key: Some(key),
                         prefix_actions: cell.actions.clone(),
                         prefix_hash: cell.state_hash,
+                        prefix_first_hits: cell.first_hits.clone(),
+                        prefix_events: cell.events.clone(),
+                        prefix_snapshot: snapshots.get(&key).cloned(),
                         hold_steps_max,
+                        swarm_mask,
                     }
                 }
                 None => {
                     let seed = config
                         .seed_start
                         .wrapping_add(fresh_counter % config.seed_count);
+                    let fault_mask = sample_fault_mask(config.fault_bits, fresh_counter, plan_seed);
                     fresh_counter += 1;
                     BranchTask {
                         branch_index,
                         seed,
+                        fault_mask,
                         parent_key: None,
                         prefix_actions: Vec::new(),
                         prefix_hash: 0,
+                        prefix_first_hits: BTreeMap::new(),
+                        prefix_events: BTreeMap::new(),
+                        prefix_snapshot: None,
                         hold_steps_max,
+                        swarm_mask,
                     }
                 }
             };
             tasks.push(task);
         }
 
-        let results = execute_wave(tasks, config, &start, &policy_factory, &check)?;
+        let results = execute_wave(tasks, config, rewind, start, policy_factory, check)?;
 
         for result in results {
             total_steps += result.new_steps;
             replayed_steps += result.replayed_steps;
+            if result.used_snapshot {
+                snapshot_restores += 1;
+            }
             merged_assertions.merge(result.assertions);
 
             let score = result.episode.trace.terminal_score;
@@ -358,7 +593,7 @@ where
 
             let mut branch_discovered = false;
             for cand in result.candidates {
-                if merge_candidate(&mut archive, cand) {
+                if merge_candidate(&mut archive, &mut snapshots, cand) {
                     branch_discovered = true;
                 }
             }
@@ -372,7 +607,7 @@ where
             episodes.push(result.episode);
         }
 
-        prune_archive(&mut archive, config.max_cells);
+        prune_archive(&mut archive, &mut snapshots, config.max_cells);
         completed_branches += wave_count;
         waves_run += 1;
     }
@@ -398,6 +633,7 @@ where
         branches_run: episodes.len(),
         total_steps,
         replayed_steps,
+        snapshot_restores,
         assertions: merged_assertions,
         episodes,
         cells,
@@ -417,26 +653,41 @@ where
     })
 }
 
-fn execute_wave<E, P, S, PF, F>(
-    mut tasks: Vec<BranchTask<E::Action>>,
+type WaveResult<A, S> = Result<Vec<BranchResult<A, S>>, ExploreError>;
+
+fn execute_wave<E, P, R, S, PF, F>(
+    mut tasks: Vec<BranchTask<E::Action, R::Snap>>,
     config: &ExploreConfig,
+    rewind: &R,
     start: &S,
     policy_factory: &PF,
     check: &F,
-) -> Result<Vec<BranchResult<E::Action>>, ExploreError>
+) -> WaveResult<E::Action, R::Snap>
 where
     E: Environment,
     E::Action: PartialEq + Send,
     P: Policy<E>,
-    S: Fn(u64) -> E + Sync,
+    R: RewindOps<E>,
+    S: Fn(u64, u64) -> E + Sync,
     PF: Fn(usize) -> P + Sync,
     F: Fn(&E, &mut Assertions) + Sync,
 {
     let workers = config.workers.min(tasks.len()).max(1);
     if workers <= 1 || tasks.len() <= 1 {
+        let mut cached_env: Option<(u64, u64, E)> = None;
         return tasks
             .iter()
-            .map(|task| run_branch(task, config, start, policy_factory, check))
+            .map(|task| {
+                run_branch(
+                    task,
+                    &mut cached_env,
+                    config,
+                    rewind,
+                    start,
+                    policy_factory,
+                    check,
+                )
+            })
             .collect();
     }
 
@@ -448,24 +699,34 @@ where
         chunks.push(tasks.drain(..take).collect::<Vec<_>>());
     }
 
-    let chunk_results: Vec<Result<Vec<BranchResult<E::Action>>, ExploreError>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|task| run_branch(task, config, start, policy_factory, check))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
+    let chunk_results: Vec<WaveResult<E::Action, R::Snap>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut cached_env: Option<(u64, u64, E)> = None;
+                    chunk
+                        .iter()
+                        .map(|task| {
+                            run_branch(
+                                task,
+                                &mut cached_env,
+                                config,
+                                rewind,
+                                start,
+                                policy_factory,
+                                check,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("explore worker thread panicked"))
-                .collect()
-        });
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("explore worker thread panicked"))
+            .collect()
+    });
 
     let mut out = Vec::with_capacity(total_tasks);
     for chunk in chunk_results {
@@ -474,73 +735,110 @@ where
     Ok(out)
 }
 
-fn run_branch<E, P, S, PF, F>(
-    task: &BranchTask<E::Action>,
+fn run_branch<E, P, R, S, PF, F>(
+    task: &BranchTask<E::Action, R::Snap>,
+    cached_env: &mut Option<(u64, u64, E)>,
     config: &ExploreConfig,
+    rewind: &R,
     start: &S,
     policy_factory: &PF,
     check: &F,
-) -> Result<BranchResult<E::Action>, ExploreError>
+) -> Result<BranchResult<E::Action, R::Snap>, ExploreError>
 where
     E: Environment,
     E::Action: PartialEq,
     P: Policy<E>,
-    S: Fn(u64) -> E,
+    R: RewindOps<E>,
+    S: Fn(u64, u64) -> E,
     PF: Fn(usize) -> P,
     F: Fn(&E, &mut Assertions),
 {
-    let mut env = start(task.seed);
     let mut assertions = Assertions::default();
     let mut actions = Vec::with_capacity(
         (task.prefix_actions.len() + config.branch_steps).min(config.max_steps_per_episode),
     );
     let mut legal = Vec::new();
+    let mut filtered = Vec::new();
     let mut candidates = Vec::new();
     let mut witnesses = Vec::new();
 
-    assertions.at_step(0);
-    check(&env, &mut assertions);
-
-    if task.prefix_actions.is_empty() {
-        record_step_witnesses(&env, task.seed, 0, &actions, &assertions, &mut witnesses);
-    }
-
-    for (idx, action) in task.prefix_actions.iter().enumerate() {
-        if env.is_terminal() {
-            return Err(ExploreError::IllegalPrefixAction {
-                seed: task.seed,
-                step: idx + 1,
-            });
+    let (mut env, replayed_steps, used_snapshot) = if let Some(ref snap) = task.prefix_snapshot {
+        let mut env = match cached_env.take() {
+            Some((s, fm, env)) if s == task.seed && fm == task.fault_mask => env,
+            _ => start(task.seed, task.fault_mask),
+        };
+        rewind.restore(&mut env, snap);
+        if task.prefix_hash != 0 {
+            let actual_hash = env.state_hash();
+            if actual_hash != task.prefix_hash {
+                return Err(ExploreError::SnapshotDiverged {
+                    seed: task.seed,
+                    step: task.prefix_actions.len(),
+                    expected_hash: task.prefix_hash,
+                    actual_hash,
+                });
+            }
         }
-        legal.clear();
-        env.legal_actions(&mut legal);
-        if !legal.contains(action) {
-            return Err(ExploreError::IllegalPrefixAction {
-                seed: task.seed,
-                step: idx + 1,
-            });
-        }
-        env.step(action);
-        actions.push(action.clone());
+        actions.extend_from_slice(&task.prefix_actions);
+        assertions.restore_prefix_history(&task.prefix_first_hits, &task.prefix_events);
         assertions.at_step(actions.len());
+        (env, 0_u64, true)
+    } else {
+        let mut env = start(task.seed, task.fault_mask);
+        assertions.at_step(0);
         check(&env, &mut assertions);
-    }
 
-    let replayed_steps = task.prefix_actions.len() as u64;
-    if !task.prefix_actions.is_empty() && task.prefix_hash != 0 {
-        let actual_hash = env.state_hash();
-        if actual_hash != task.prefix_hash {
-            return Err(ExploreError::PrefixDiverged {
-                seed: task.seed,
-                step: actions.len(),
-                expected_hash: task.prefix_hash,
-                actual_hash,
-            });
+        if task.prefix_actions.is_empty() {
+            record_step_witnesses(
+                &env,
+                task.seed,
+                task.fault_mask,
+                0,
+                &actions,
+                &assertions,
+                &mut witnesses,
+            );
         }
-    }
+
+        for (idx, action) in task.prefix_actions.iter().enumerate() {
+            if env.is_terminal() {
+                return Err(ExploreError::IllegalPrefixAction {
+                    seed: task.seed,
+                    step: idx + 1,
+                });
+            }
+            legal.clear();
+            env.legal_actions(&mut legal);
+            if !legal.contains(action) {
+                return Err(ExploreError::IllegalPrefixAction {
+                    seed: task.seed,
+                    step: idx + 1,
+                });
+            }
+            env.step(action);
+            actions.push(action.clone());
+            assertions.at_step(actions.len());
+            check(&env, &mut assertions);
+        }
+
+        let replayed = task.prefix_actions.len() as u64;
+        if !task.prefix_actions.is_empty() && task.prefix_hash != 0 {
+            let actual_hash = env.state_hash();
+            if actual_hash != task.prefix_hash {
+                return Err(ExploreError::PrefixDiverged {
+                    seed: task.seed,
+                    step: actions.len(),
+                    expected_hash: task.prefix_hash,
+                    actual_hash,
+                });
+            }
+        }
+        (env, replayed, false)
+    };
 
     let mut branch_rng = SeedRng::new(
         task.seed
+            ^ task.fault_mask.wrapping_mul(0xd134_2543_de82_ef95)
             ^ (task.branch_index as u64).wrapping_mul(0xa076_1d64_78bd_642f)
             ^ 0xe703_7ed1_a0b4_28db,
     );
@@ -549,6 +847,7 @@ where
 
     let remaining_episode = config.max_steps_per_episode.saturating_sub(actions.len());
     let suffix_budget = config.branch_steps.min(remaining_episode);
+    let branch_step_limit = actions.len() + suffix_budget;
     let mut prev_reached_count = assertions.first_hits().len();
     let mut new_steps = 0_u64;
     let mut last_archived_step = None;
@@ -562,12 +861,28 @@ where
         if legal.is_empty() {
             break;
         }
-        let chosen_index = policy.select_action(&env, &legal, &mut branch_rng);
-        debug_assert!(
-            chosen_index < legal.len(),
-            "policy returned out-of-bounds action"
-        );
-        let chosen = legal[chosen_index].clone();
+
+        let chosen = if task.swarm_mask == u64::MAX {
+            let idx = policy.select_action(&env, &legal, &mut branch_rng);
+            debug_assert!(idx < legal.len(), "policy returned out-of-bounds action");
+            legal[idx].clone()
+        } else {
+            filtered.clear();
+            for action in &legal {
+                if env.action_family(action) & !task.swarm_mask == 0 {
+                    filtered.push(action.clone());
+                }
+            }
+            let menu = if filtered.is_empty() {
+                &legal
+            } else {
+                &filtered
+            };
+            let idx = policy.select_action(&env, menu, &mut branch_rng);
+            debug_assert!(idx < menu.len(), "policy returned out-of-bounds action");
+            menu[idx].clone()
+        };
+
         env.step(&chosen);
         actions.push(chosen);
         new_steps += 1;
@@ -578,7 +893,15 @@ where
 
         let milestone_hit_now = assertions.first_hits().len() > prev_reached_count;
         if milestone_hit_now {
-            record_step_witnesses(&env, task.seed, step, &actions, &assertions, &mut witnesses);
+            record_step_witnesses(
+                &env,
+                task.seed,
+                task.fault_mask,
+                step,
+                &actions,
+                &assertions,
+                &mut witnesses,
+            );
             prev_reached_count = assertions.first_hits().len();
         }
 
@@ -587,7 +910,14 @@ where
             && step < config.max_steps_per_episode
             && (milestone_hit_now || step.is_multiple_of(config.checkpoint_interval))
         {
-            candidates.push(build_candidate(&env, task.seed, &actions, &assertions));
+            candidates.push(build_candidate(
+                &env,
+                task.seed,
+                task.fault_mask,
+                &actions,
+                &assertions,
+                rewind,
+            ));
             last_archived_step = Some(step);
         }
     }
@@ -599,16 +929,26 @@ where
         && final_step < config.max_steps_per_episode
         && last_archived_step != Some(final_step)
     {
-        candidates.push(build_candidate(&env, task.seed, &actions, &assertions));
+        candidates.push(build_candidate(
+            &env,
+            task.seed,
+            task.fault_mask,
+            &actions,
+            &assertions,
+            rewind,
+        ));
     }
 
-    let episode = Episode::finish(
+    let episode = Episode::finish_with_faults(
         &env,
         task.seed,
+        task.fault_mask,
         actions,
         &assertions,
-        config.max_steps_per_episode,
+        branch_step_limit,
     );
+
+    *cached_env = Some((task.seed, task.fault_mask, env));
 
     Ok(BranchResult {
         parent_key: task.parent_key,
@@ -618,7 +958,31 @@ where
         witnesses,
         new_steps,
         replayed_steps,
+        used_snapshot,
     })
+}
+
+fn sample_fault_mask(fault_bits: u64, fresh_counter: u64, plan_seed: u64) -> u64 {
+    if fault_bits == 0 || fresh_counter.is_multiple_of(4) {
+        return 0;
+    }
+    let sampled = Schedule {
+        mix: Mix::Meta,
+        period: None,
+    }
+    .mask(plan_seed ^ 0x3c6e_f372_fe94_f82b, 0)
+        & fault_bits;
+    if sampled != 0 {
+        sampled
+    } else {
+        // Ensure non-control fault slots exercise at least one fault bit.
+        let mut bits = fault_bits;
+        let pick = SeedRng::new(plan_seed).next_usize(fault_bits.count_ones() as usize);
+        for _ in 0..pick {
+            bits &= bits - 1;
+        }
+        bits.isolate_lowest_one()
+    }
 }
 
 fn has_always_failure(assertions: &Assertions) -> bool {
@@ -673,13 +1037,20 @@ fn cell_weight<A>(cell: &ArchiveCell<A>) -> u64 {
     base.saturating_mul(milestone_bonus)
 }
 
-fn build_candidate<E: Environment>(
+fn build_candidate<E: Environment, R: RewindOps<E>>(
     env: &E,
     seed: u64,
+    fault_mask: u64,
     actions: &[E::Action],
     assertions: &Assertions,
-) -> CandidateCell<E::Action> {
+    rewind: &R,
+) -> CandidateCell<E::Action, R::Snap> {
     let reached: Vec<String> = assertions.first_hits().keys().cloned().collect();
+    let events: BTreeMap<String, usize> = assertions
+        .events()
+        .iter()
+        .map(|(name, stats)| (name.clone(), stats.first_step))
+        .collect();
     let state_cell = env
         .coverage_cell()
         .unwrap_or_else(|| quantize_score(env.score()));
@@ -688,19 +1059,25 @@ fn build_candidate<E: Environment>(
         key: CellKey {
             state_cell,
             reached_hash,
+            fault_mask,
         },
         seed,
+        fault_mask,
         step: actions.len(),
         score: env.score(),
         state_hash: env.state_hash(),
         reached,
+        first_hits: assertions.first_hits().clone(),
+        events,
         actions: actions.to_vec(),
+        snapshot: rewind.capture(env),
     }
 }
 
 fn record_step_witnesses<E: Environment>(
     env: &E,
     seed: u64,
+    fault_mask: u64,
     step: usize,
     actions: &[E::Action],
     assertions: &Assertions,
@@ -711,6 +1088,7 @@ fn record_step_witnesses<E: Environment>(
             out.push(MilestoneWitness {
                 marker: marker.clone(),
                 seed,
+                fault_mask,
                 step,
                 score: env.score(),
                 state_hash: env.state_hash(),
@@ -725,45 +1103,69 @@ fn merge_witness<A>(
     candidate: MilestoneWitness<A>,
 ) {
     match witnesses.get(&candidate.marker) {
+        // Prefer fault-free witnesses over fault-injected ones, then shortest step.
         Some(existing)
-            if (existing.step, existing.seed, existing.state_hash)
-                <= (candidate.step, candidate.seed, candidate.state_hash) => {}
+            if (
+                existing.fault_mask != 0,
+                existing.step,
+                existing.seed,
+                existing.state_hash,
+            ) <= (
+                candidate.fault_mask != 0,
+                candidate.step,
+                candidate.seed,
+                candidate.state_hash,
+            ) => {}
         _ => {
             witnesses.insert(candidate.marker.clone(), candidate);
         }
     }
 }
 
-fn merge_candidate<A>(
+fn merge_candidate<A, S>(
     archive: &mut BTreeMap<CellKey, ArchiveCell<A>>,
-    cand: CandidateCell<A>,
+    snapshots: &mut BTreeMap<CellKey, S>,
+    cand: CandidateCell<A, S>,
 ) -> bool {
     debug_assert_eq!(cand.actions.len(), cand.step);
     if let Some(existing) = archive.get_mut(&cand.key) {
         existing.visits += 1;
         if is_better_witness(&cand, existing) {
             existing.seed = cand.seed;
+            existing.fault_mask = cand.fault_mask;
             existing.step = cand.step;
             existing.score = cand.score;
             existing.state_hash = cand.state_hash;
             existing.reached = cand.reached;
+            existing.first_hits = cand.first_hits;
+            existing.events = cand.events;
             existing.actions = cand.actions;
+            if let Some(snap) = cand.snapshot {
+                snapshots.insert(cand.key, snap);
+            }
             return true;
         }
         return false;
     }
 
-    let cell_id = cand.key.cell_id();
+    let key = cand.key;
+    let cell_id = key.cell_id();
+    if let Some(snap) = cand.snapshot {
+        snapshots.insert(key, snap);
+    }
     archive.insert(
-        cand.key,
+        key,
         ArchiveCell {
-            key: cand.key,
+            key,
             cell_id,
             seed: cand.seed,
+            fault_mask: cand.fault_mask,
             step: cand.step,
             score: cand.score,
             state_hash: cand.state_hash,
             reached: cand.reached,
+            first_hits: cand.first_hits,
+            events: cand.events,
             actions: cand.actions,
             visits: 1,
             selections: 0,
@@ -774,7 +1176,7 @@ fn merge_candidate<A>(
     true
 }
 
-fn is_better_witness<A>(cand: &CandidateCell<A>, existing: &ArchiveCell<A>) -> bool {
+fn is_better_witness<A, S>(cand: &CandidateCell<A, S>, existing: &ArchiveCell<A>) -> bool {
     match cand.score.total_cmp(&existing.score) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
@@ -785,7 +1187,11 @@ fn is_better_witness<A>(cand: &CandidateCell<A>, existing: &ArchiveCell<A>) -> b
     }
 }
 
-fn prune_archive<A>(archive: &mut BTreeMap<CellKey, ArchiveCell<A>>, max_cells: usize) {
+fn prune_archive<A, S>(
+    archive: &mut BTreeMap<CellKey, ArchiveCell<A>>,
+    snapshots: &mut BTreeMap<CellKey, S>,
+    max_cells: usize,
+) {
     while archive.len() > max_cells {
         let victim = archive
             .iter()
@@ -801,6 +1207,7 @@ fn prune_archive<A>(archive: &mut BTreeMap<CellKey, ArchiveCell<A>>, max_cells: 
             .map(|(k, _)| *k);
         if let Some(key) = victim {
             archive.remove(&key);
+            snapshots.remove(&key);
         } else {
             break;
         }

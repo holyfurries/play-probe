@@ -9,10 +9,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use play_probe_core::{
-    Assertions, CampaignConfig, Environment, Episode, Outcome, PropertyKind, minimize_failure,
-    replay_checked, run_campaign_parallel,
+    Assertions, CampaignConfig, Environment, Episode, Outcome, PropertyKind, Snapshot,
+    minimize_failure, replay_checked_with_faults, run_campaign_parallel_with,
 };
-use play_probe_policies::explore::{ExploreConfig, ExploreError, ExploreReport, explore};
+use play_probe_policies::explore::{
+    ExploreConfig, ExploreError, ExploreReport, explore, explore_snapshotted,
+};
 use play_probe_policies::{RandomPolicy, StickyRandomPolicy};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA_VERSION: u32 = 1;
 
 const MAX_FRONTIER_TRACE_FILES: usize = 16;
+const MAX_CORRELATION_CLUES: usize = 8;
 
 /// Documented CI exit codes.
 pub mod exit_code {
@@ -67,6 +70,8 @@ pub struct Manifest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FindingSummary {
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub first_failing_step: usize,
     pub failed_assertions: Vec<String>,
     pub final_hash: u64,
@@ -77,6 +82,8 @@ pub struct FindingSummary {
 pub struct WitnessSummary {
     pub marker: String,
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub step: usize,
     pub score: f64,
     pub final_hash: u64,
@@ -87,6 +94,8 @@ pub struct WitnessSummary {
 pub struct CellSummary {
     pub cell_id: String,
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub step: usize,
     pub score: f64,
     pub visits: u64,
@@ -103,6 +112,8 @@ pub struct ExplorationSummary {
     pub branches_run: usize,
     pub total_steps: u64,
     pub replayed_steps: u64,
+    #[serde(default)]
+    pub snapshot_restores: u64,
     pub cells_discovered: usize,
     pub frontier: Vec<CellSummary>,
 }
@@ -118,8 +129,41 @@ pub struct PropertySummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventSummary {
+    pub name: String,
+    pub count: u64,
+    pub runs_hit: usize,
+    pub first_step: usize,
+    pub last_step: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CorrelationClue {
+    pub tag: String,
+    pub both: usize,
+    pub failure_only: usize,
+    pub tag_only: usize,
+    /// Fraction of failing runs that also exhibited `tag` (`0.0..=1.0`).
+    pub recall: f64,
+    /// Relative risk: `P(failure | tag) / P(failure)`.
+    pub lift: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FailureCorrelation {
+    pub failure: String,
+    pub failing_runs: usize,
+    pub total_runs: usize,
+    pub fault_free_failures: usize,
+    pub fault_injected_failures: usize,
+    pub clues: Vec<CorrelationClue>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EpisodeSummary {
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub outcome: Outcome,
     #[serde(default)]
     pub reason: Option<String>,
@@ -128,6 +172,8 @@ pub struct EpisodeSummary {
     pub reached: Vec<String>,
     #[serde(default)]
     pub first_hits: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub events: BTreeMap<String, usize>,
     #[serde(default)]
     pub metrics: BTreeMap<String, f64>,
     pub failures: Vec<String>,
@@ -156,6 +202,10 @@ pub struct Summary {
     #[serde(default)]
     pub properties: Vec<PropertySummary>,
     #[serde(default)]
+    pub events: Vec<EventSummary>,
+    #[serde(default)]
+    pub correlations: Vec<FailureCorrelation>,
+    #[serde(default)]
     pub action_counts: Vec<(String, usize)>,
     #[serde(default)]
     pub action_seed_counts: BTreeMap<String, usize>,
@@ -175,10 +225,186 @@ pub struct SavedTrace<A> {
     pub game_version: String,
     pub adapter_version: String,
     pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub first_failing_step: Option<usize>,
     pub failed_assertions: Vec<String>,
     pub final_hash: u64,
     pub actions: Vec<A>,
+}
+
+/// Filter parameters for querying a saved campaign's `summary.json`.
+#[derive(Clone, Debug, Default)]
+pub struct QueryFilter {
+    pub has: Option<String>,
+    pub without: Option<String>,
+    pub outcome: Option<String>,
+    pub reason: Option<String>,
+    pub faults: FaultFilter,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaultFilter {
+    #[default]
+    Any,
+    None,
+    Active,
+}
+
+impl QueryFilter {
+    pub fn matches(&self, ep: &EpisodeSummary) -> bool {
+        if let Some(ref tag) = self.has
+            && !tag.is_empty()
+            && !episode_has_tag(ep, tag)
+        {
+            return false;
+        }
+        if let Some(ref tag) = self.without
+            && !tag.is_empty()
+            && episode_has_tag(ep, tag)
+        {
+            return false;
+        }
+        if let Some(ref outcome) = self.outcome
+            && !outcome.is_empty()
+            && !format!("{:?}", ep.outcome).eq_ignore_ascii_case(outcome)
+        {
+            return false;
+        }
+        if let Some(ref reason) = self.reason
+            && !reason.is_empty()
+        {
+            let actual = ep.reason.as_deref().unwrap_or("");
+            if !actual
+                .to_ascii_lowercase()
+                .contains(&reason.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+        match self.faults {
+            FaultFilter::Any => true,
+            FaultFilter::None => ep.fault_mask == 0,
+            FaultFilter::Active => ep.fault_mask != 0,
+        }
+    }
+}
+
+/// Returns true if an episode contains `tag` as a reached `sometimes` property,
+/// a diagnostic `event`, a failed `always` assertion, or a `fault:bit_N` flag.
+pub fn episode_has_tag(ep: &EpisodeSummary, tag: &str) -> bool {
+    if ep.reached.iter().any(|name| name == tag)
+        || ep.events.contains_key(tag)
+        || ep.failures.iter().any(|name| name == tag)
+    {
+        return true;
+    }
+    if tag == "fault:any" {
+        return ep.fault_mask != 0;
+    }
+    if tag == "fault:none" {
+        return ep.fault_mask == 0;
+    }
+    if let Some(bit_str) = tag.strip_prefix("fault:bit_")
+        && let Ok(bit) = bit_str.parse::<u32>()
+        && bit < 64
+    {
+        return (ep.fault_mask & (1_u64 << bit)) != 0;
+    }
+    false
+}
+
+/// Query a saved campaign directory (`summary.json`) offline and print matching
+/// episodes and co-occurrence counts.
+pub fn run_query_dir(root: &Path, filter: &QueryFilter, limit: usize) -> i32 {
+    let raw = match fs::read_to_string(root.join("summary.json")) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!(
+                "runner error: failed to read {}/summary.json: {err}",
+                root.display()
+            );
+            return exit_code::RUNNER_ERROR;
+        }
+    };
+    let summary: Summary = match serde_json::from_str(&raw) {
+        Ok(summary) => summary,
+        Err(err) => {
+            eprintln!("runner error: invalid summary.json: {err}");
+            return exit_code::RUNNER_ERROR;
+        }
+    };
+
+    let matched: Vec<&EpisodeSummary> = summary
+        .episodes
+        .iter()
+        .filter(|ep| filter.matches(ep))
+        .collect();
+    let total = summary.episodes.len();
+    let pct = if total > 0 {
+        (matched.len() as f64) * 100.0 / (total as f64)
+    } else {
+        0.0
+    };
+    println!(
+        "QUERY: {}/{} runs matched ({:.1}%) in {}",
+        matched.len(),
+        total,
+        pct,
+        root.display()
+    );
+    for ep in matched.iter().take(limit) {
+        println!(
+            "  seed={} faults={:#x} outcome={:?} steps={} score={:.2} reached={:?} events={:?} failures={:?}",
+            ep.seed,
+            ep.fault_mask,
+            ep.outcome,
+            ep.steps,
+            ep.score,
+            ep.reached,
+            ep.events,
+            ep.failures,
+        );
+    }
+    if !summary.correlations.is_empty() {
+        println!("CORRELATIONS:");
+        for corr in &summary.correlations {
+            println!(
+                "  failure={} ({}/{} runs; fault_free={}, fault_injected={})",
+                corr.failure,
+                corr.failing_runs,
+                corr.total_runs,
+                corr.fault_free_failures,
+                corr.fault_injected_failures
+            );
+            for clue in corr.clues.iter().take(4) {
+                println!(
+                    "    tag={} recall={:.0}% lift={:.2}x (both={}, fail_only={}, tag_only={})",
+                    clue.tag,
+                    clue.recall * 100.0,
+                    clue.lift,
+                    clue.both,
+                    clue.failure_only,
+                    clue.tag_only
+                );
+            }
+        }
+    }
+    exit_code::PASS
+}
+
+fn parse_u64_radix(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|err| format!("invalid hex u64 {input:?}: {err}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|err| format!("invalid u64 {input:?}: {err}"))
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -210,6 +436,9 @@ enum Command {
         /// Maximum sticky action hold steps (1 = uniform random).
         #[arg(long, default_value_t = 1)]
         sticky: usize,
+        /// Fixed fault-injection bitmask (decimal or `0x...` hex; 0 = fault-free).
+        #[arg(long, default_value_t = 0, value_parser = parse_u64_radix)]
+        fault_mask: u64,
         /// Optional trained PolicyCheckpoint JSON to evaluate instead of random exploration.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
@@ -243,6 +472,15 @@ enum Command {
         /// Upper bound on sticky action burst length (1 = pure random).
         #[arg(long, default_value_t = 8)]
         max_hold: usize,
+        /// Disable Swarm action-family masking even if the adapter tags action families.
+        #[arg(long)]
+        no_swarm: bool,
+        /// Bitset of deterministic fault-injection flags to sample across roots (decimal or `0x...`).
+        #[arg(long, default_value_t = 0, value_parser = parse_u64_radix)]
+        fault_bits: u64,
+        /// Disable in-memory snapshot fast-path on `Snapshot` targets (forces prefix replay).
+        #[arg(long)]
+        no_snapshots: bool,
         /// Output directory for manifest, summary, findings, and witnesses.
         #[arg(long, default_value = "play-probe-out")]
         out: PathBuf,
@@ -272,6 +510,30 @@ enum Command {
         #[arg(long = "try-action")]
         try_actions: Vec<usize>,
     },
+    /// Query a saved campaign's `summary.json` for co-occurring markers, events, faults, and outcomes.
+    Query {
+        /// Campaign output directory containing `summary.json`.
+        #[arg(long, default_value = "play-probe-out")]
+        root: PathBuf,
+        /// Require this marker, event, failure, or `fault:bit_N` tag.
+        #[arg(long)]
+        has: Option<String>,
+        /// Exclude runs that contain this marker, event, failure, or `fault:bit_N` tag.
+        #[arg(long)]
+        without: Option<String>,
+        /// Filter by episode outcome (`Win`, `Loss`, `Timeout`, `Terminal`, `NoActions`).
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Filter by substring in `end_reason`.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Filter by fault status: `any`, `none`, or `active`.
+        #[arg(long, default_value = "any")]
+        faults: String,
+        /// Maximum matching runs to print.
+        #[arg(long, default_value_t = 16)]
+        limit: usize,
+    },
 }
 
 /// Entry point for a game-owned probe executable.
@@ -296,6 +558,29 @@ where
     })
 }
 
+/// Entry point for a game-owned probe executable whose environment implements
+/// [`Snapshot`], enabling O(1) snapshot-accelerated `explore` rewinds.
+pub fn run_snapshot_cli<E, F>(meta: AdapterMeta, check: F) -> ExitCode
+where
+    E: Snapshot,
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    let code = run_snapshot_cli_from(std::env::args_os(), meta, check);
+    ExitCode::from(code as u8)
+}
+
+#[cfg(feature = "bevy")]
+pub fn run_bevy_snapshot_cli<G>(meta: AdapterMeta) -> ExitCode
+where
+    G: crate::bevy::BevySnapshotGame,
+    G::Action: Serialize + DeserializeOwned + PartialEq + Send,
+{
+    run_snapshot_cli::<crate::bevy::BevyEnv<G>, _>(meta, |env, assertions| {
+        env.check(assertions);
+    })
+}
+
 /// Entry point for a game-owned probe executable whose environment also
 /// implements [`crate::learn::LearnEnv`], enabling `run --checkpoint <ckpt.json>`.
 pub fn run_learn_cli<E, F>(meta: AdapterMeta, check: F) -> ExitCode
@@ -306,6 +591,73 @@ where
 {
     let code = run_learn_cli_from(std::env::args_os(), meta, check);
     ExitCode::from(code as u8)
+}
+
+/// Testable entry point for `Snapshot` targets (enables O(1) snapshot rewinds in `explore`).
+pub fn run_snapshot_cli_from<E, F>(
+    args: impl IntoIterator<Item = OsString>,
+    meta: AdapterMeta,
+    check: F,
+) -> i32
+where
+    E: Snapshot,
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return if err.use_stderr() {
+                exit_code::RUNNER_ERROR
+            } else {
+                exit_code::PASS
+            };
+        }
+    };
+
+    match cli.command {
+        Command::Explore {
+            seed,
+            episodes,
+            max_steps,
+            branches,
+            branch_steps,
+            wave_size,
+            max_cells,
+            checkpoint_interval,
+            max_hold,
+            no_swarm,
+            fault_bits,
+            no_snapshots,
+            out,
+            workers,
+        } => {
+            let config = match parse_explore_config(
+                seed,
+                episodes,
+                max_steps,
+                branches,
+                branch_steps,
+                wave_size,
+                max_cells,
+                checkpoint_interval,
+                max_hold,
+                !no_swarm,
+                fault_bits,
+                workers,
+            ) {
+                Ok(cfg) => cfg,
+                Err(code) => return code,
+            };
+            if no_snapshots {
+                execute_explore::<E, F>(&meta, &config, &out, &check)
+            } else {
+                execute_explore_snapshotted::<E, F>(&meta, &config, &out, &check)
+            }
+        }
+        other => dispatch_common::<E, F>(other, &meta, &check),
+    }
 }
 
 /// Testable entry point for `LearnEnv` targets (supports `run --checkpoint`).
@@ -339,6 +691,7 @@ where
             out,
             workers,
             sticky: _,
+            fault_mask,
             checkpoint: Some(ckpt_path),
         } => {
             let raw = match fs::read_to_string(&ckpt_path) {
@@ -371,12 +724,16 @@ where
                 seed_count: episodes,
                 max_steps_per_episode: max_steps,
             };
-            let report = run_campaign_parallel::<E, crate::learn::PolicyCheckpoint, _, _>(
+            let mut report = run_campaign_parallel_with::<E, crate::learn::PolicyCheckpoint>(
                 &config,
                 workers,
+                |s| E::from_seed_with_faults(s, fault_mask),
                 || ckpt.clone(),
                 |env, assertions| check(env, assertions),
             );
+            for ep in &mut report.episodes {
+                ep.fault_mask = fault_mask;
+            }
             finalize_run::<E, F>(&meta, &config, &out, report, &check)
         }
         other => dispatch_common::<E, F>(other, &meta, &check),
@@ -409,6 +766,50 @@ where
     dispatch_common::<E, F>(cli.command, &meta, &check)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn parse_explore_config(
+    seed: u64,
+    episodes: u64,
+    max_steps: usize,
+    branches: usize,
+    branch_steps: usize,
+    wave_size: usize,
+    max_cells: usize,
+    checkpoint_interval: usize,
+    max_hold: usize,
+    swarm: bool,
+    fault_bits: u64,
+    workers: usize,
+) -> Result<ExploreConfig, i32> {
+    if episodes == 0
+        || max_steps == 0
+        || branches == 0
+        || branch_steps == 0
+        || wave_size == 0
+        || max_cells == 0
+        || checkpoint_interval == 0
+        || max_hold == 0
+        || workers == 0
+    {
+        eprintln!("runner error: explore numeric budgets and --workers must be positive");
+        return Err(exit_code::RUNNER_ERROR);
+    }
+    Ok(ExploreConfig {
+        seed_start: seed,
+        seed_count: episodes,
+        max_steps_per_episode: max_steps,
+        branches,
+        branch_steps,
+        wave_size,
+        max_cells,
+        checkpoint_interval,
+        max_hold_steps: max_hold,
+        swarm,
+        fault_bits,
+        workers,
+    })
+}
+
 fn dispatch_common<E, F>(command: Command, meta: &AdapterMeta, check: &F) -> i32
 where
     E: Environment,
@@ -430,9 +831,10 @@ where
             out,
             workers,
             sticky,
+            fault_mask,
             checkpoint: None,
         } => execute_run::<E, F>(
-            meta, seed, episodes, max_steps, workers, sticky, &out, check,
+            meta, seed, episodes, max_steps, workers, sticky, fault_mask, &out, check,
         ),
         Command::Explore {
             seed,
@@ -444,33 +846,28 @@ where
             max_cells,
             checkpoint_interval,
             max_hold,
+            no_swarm,
+            fault_bits,
+            no_snapshots: _,
             out,
             workers,
         } => {
-            if episodes == 0
-                || max_steps == 0
-                || branches == 0
-                || branch_steps == 0
-                || wave_size == 0
-                || max_cells == 0
-                || checkpoint_interval == 0
-                || max_hold == 0
-                || workers == 0
-            {
-                eprintln!("runner error: explore numeric budgets and --workers must be positive");
-                return exit_code::RUNNER_ERROR;
-            }
-            let config = ExploreConfig {
-                seed_start: seed,
-                seed_count: episodes,
-                max_steps_per_episode: max_steps,
+            let config = match parse_explore_config(
+                seed,
+                episodes,
+                max_steps,
                 branches,
                 branch_steps,
                 wave_size,
                 max_cells,
                 checkpoint_interval,
-                max_hold_steps: max_hold,
+                max_hold,
+                !no_swarm,
+                fault_bits,
                 workers,
+            ) {
+                Ok(cfg) => cfg,
+                Err(code) => return code,
             };
             execute_explore::<E, F>(meta, &config, &out, check)
         }
@@ -484,6 +881,33 @@ where
             at,
             try_actions,
         } => execute_inspect::<E, F>(meta, &trace, at, &try_actions, check),
+        Command::Query {
+            root,
+            has,
+            without,
+            outcome,
+            reason,
+            faults,
+            limit,
+        } => {
+            let fault_filter = match faults.to_ascii_lowercase().as_str() {
+                "any" => FaultFilter::Any,
+                "none" => FaultFilter::None,
+                "active" => FaultFilter::Active,
+                _ => {
+                    eprintln!("runner error: --faults must be any, none, or active");
+                    return exit_code::RUNNER_ERROR;
+                }
+            };
+            let filter = QueryFilter {
+                has,
+                without,
+                outcome,
+                reason,
+                faults: fault_filter,
+            };
+            run_query_dir(&root, &filter, limit)
+        }
     }
 }
 
@@ -495,6 +919,7 @@ fn execute_run<E, F>(
     max_steps: usize,
     workers: usize,
     sticky: usize,
+    fault_mask: u64,
     out_dir: &Path,
     check: &F,
 ) -> i32
@@ -512,21 +937,26 @@ where
         seed_count: episodes,
         max_steps_per_episode: max_steps,
     };
-    let report = if sticky == 1 {
-        run_campaign_parallel::<E, RandomPolicy, _, _>(
+    let mut report = if sticky == 1 {
+        run_campaign_parallel_with::<E, RandomPolicy>(
             &config,
             workers,
+            |s| E::from_seed_with_faults(s, fault_mask),
             || RandomPolicy,
             |env, assertions| check(env, assertions),
         )
     } else {
-        run_campaign_parallel::<E, StickyRandomPolicy<E::Action>, _, _>(
+        run_campaign_parallel_with::<E, StickyRandomPolicy<E::Action>>(
             &config,
             workers,
+            |s| E::from_seed_with_faults(s, fault_mask),
             || StickyRandomPolicy::new(sticky),
             |env, assertions| check(env, assertions),
         )
     };
+    for ep in &mut report.episodes {
+        ep.fault_mask = fault_mask;
+    }
     finalize_run::<E, F>(meta, &config, out_dir, report, check)
 }
 
@@ -543,8 +973,32 @@ where
 {
     let report = match explore::<E, _>(config, |env, assertions| check(env, assertions)) {
         Ok(report) => report,
+        Err(err) => {
+            eprintln!("DIVERGENCE: {err}");
+            return exit_code::REPLAY_DIVERGENCE;
+        }
+    };
+    finalize_explore::<E, F>(meta, config, out_dir, report, check)
+}
+
+fn execute_explore_snapshotted<E, F>(
+    meta: &AdapterMeta,
+    config: &ExploreConfig,
+    out_dir: &Path,
+    check: &F,
+) -> i32
+where
+    E: Snapshot,
+    E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    F: Fn(&E, &mut Assertions) + Sync,
+{
+    let report = match explore_snapshotted::<E, _>(config, |env, assertions| check(env, assertions))
+    {
+        Ok(report) => report,
         Err(
-            err @ (ExploreError::IllegalPrefixAction { .. } | ExploreError::PrefixDiverged { .. }),
+            err @ (ExploreError::IllegalPrefixAction { .. }
+            | ExploreError::PrefixDiverged { .. }
+            | ExploreError::SnapshotDiverged { .. }),
         ) => {
             eprintln!("DIVERGENCE: {err}");
             return exit_code::REPLAY_DIVERGENCE;
@@ -598,7 +1052,9 @@ where
     };
     let (action_counts, action_seed_counts) = summarize_actions(bundle.episodes);
     let properties = summarize_properties(bundle.assertions, bundle.episodes);
+    let events = summarize_events(bundle.assertions, bundle.episodes);
     let episodes = summarize_episodes(bundle.episodes);
+    let correlations = compute_failure_correlations(&episodes);
     let count = |outcome| {
         bundle
             .episodes
@@ -626,6 +1082,8 @@ where
         score_mean: bundle.score_mean,
         score_max: bundle.score_max,
         properties,
+        events,
+        correlations: correlations.clone(),
         action_counts,
         action_seed_counts,
         episodes,
@@ -644,6 +1102,7 @@ where
         timed_out,
         no_actions,
         &findings,
+        &correlations,
         bundle.exploration.as_ref(),
     )
 }
@@ -732,6 +1191,7 @@ where
             game_version: meta.game_version.clone(),
             adapter_version: meta.adapter_version.clone(),
             seed: witness.seed,
+            fault_mask: witness.fault_mask,
             first_failing_step: None,
             failed_assertions: Vec::new(),
             final_hash: witness.state_hash,
@@ -744,6 +1204,7 @@ where
         witnesses.push(WitnessSummary {
             marker: witness.marker.clone(),
             seed: witness.seed,
+            fault_mask: witness.fault_mask,
             step: witness.step,
             score: witness.score,
             final_hash: witness.state_hash,
@@ -762,6 +1223,7 @@ where
                 game_version: meta.game_version.clone(),
                 adapter_version: meta.adapter_version.clone(),
                 seed: cell.seed,
+                fault_mask: cell.fault_mask,
                 first_failing_step: None,
                 failed_assertions: Vec::new(),
                 final_hash: cell.state_hash,
@@ -778,6 +1240,7 @@ where
         frontier.push(CellSummary {
             cell_id: cell_id_hex,
             seed: cell.seed,
+            fault_mask: cell.fault_mask,
             step: cell.step,
             score: cell.score,
             visits: cell.visits,
@@ -794,6 +1257,7 @@ where
         branches_run: report.branches_run,
         total_steps: report.total_steps,
         replayed_steps: report.replayed_steps,
+        snapshot_restores: report.snapshot_restores,
         cells_discovered: report.cells.len(),
         frontier,
     };
@@ -827,19 +1291,30 @@ where
     E::Action: Serialize + DeserializeOwned + PartialEq,
     F: Fn(&E, &mut Assertions),
 {
-    let mut best_by_key: BTreeMap<(u64, Vec<String>), play_probe_core::ReplayOutcome<E::Action>> =
-        BTreeMap::new();
+    let mut best_by_key: BTreeMap<
+        (u64, u64, Vec<String>),
+        play_probe_core::ReplayOutcome<E::Action>,
+    > = BTreeMap::new();
     let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
 
     for ep in episodes {
         if ep.failures.is_empty() {
             continue;
         }
-        let outcome = replay_checked::<E, _>(ep.trace.seed, &ep.trace.actions, &mut check_mut);
+        let outcome = replay_checked_with_faults::<E, _>(
+            ep.trace.seed,
+            ep.fault_mask,
+            &ep.trace.actions,
+            &mut check_mut,
+        );
         if !outcome.failed() {
             continue;
         }
-        let key = (ep.trace.seed, outcome.failed_assertions.clone());
+        let key = (
+            ep.trace.seed,
+            ep.fault_mask,
+            outcome.failed_assertions.clone(),
+        );
         let step = outcome.first_failing_step.unwrap_or(outcome.trace.steps);
         let replace = match best_by_key.get(&key) {
             None => true,
@@ -855,7 +1330,7 @@ where
 
     let mut used_seeds: BTreeMap<u64, usize> = BTreeMap::new();
     let mut findings = Vec::with_capacity(best_by_key.len());
-    for ((seed, _), outcome) in best_by_key {
+    for ((seed, fault_mask, _), outcome) in best_by_key {
         let occurrence = used_seeds.entry(seed).or_insert(0);
         let trace_rel = if *occurrence == 0 {
             format!("traces/seed-{seed}.json")
@@ -871,6 +1346,7 @@ where
             game_version: meta.game_version.clone(),
             adapter_version: meta.adapter_version.clone(),
             seed,
+            fault_mask,
             first_failing_step: outcome.first_failing_step,
             failed_assertions: outcome.failed_assertions.clone(),
             final_hash: outcome.final_hash,
@@ -885,6 +1361,7 @@ where
         }
         findings.push(FindingSummary {
             seed,
+            fault_mask,
             first_failing_step: outcome.first_failing_step.unwrap_or(outcome.trace.steps),
             failed_assertions: outcome.failed_assertions,
             final_hash: outcome.final_hash,
@@ -907,6 +1384,7 @@ where
 {
     struct Candidate<'a, A> {
         has_failure: bool,
+        fault_mask: u64,
         step: usize,
         seed: u64,
         prefix: &'a [A],
@@ -919,13 +1397,14 @@ where
             let prefix = &ep.trace.actions[..step.min(ep.trace.actions.len())];
             match shortest.get(marker) {
                 Some(old)
-                    if (old.has_failure, old.step, old.seed)
-                        <= (has_failure, step, ep.trace.seed) => {}
+                    if (old.has_failure, old.fault_mask != 0, old.step, old.seed)
+                        <= (has_failure, ep.fault_mask != 0, step, ep.trace.seed) => {}
                 _ => {
                     shortest.insert(
                         marker.clone(),
                         Candidate {
                             has_failure,
+                            fault_mask: ep.fault_mask,
                             step,
                             seed: ep.trace.seed,
                             prefix,
@@ -940,11 +1419,15 @@ where
     for (
         marker,
         Candidate {
-            step, seed, prefix, ..
+            fault_mask,
+            step,
+            seed,
+            prefix,
+            ..
         },
     ) in shortest
     {
-        let mut env = E::from_seed(seed);
+        let mut env = E::from_seed_with_faults(seed, fault_mask);
         let mut assertions = Assertions::default();
         assertions.at_step(0);
         check(&env, &mut assertions);
@@ -972,6 +1455,7 @@ where
             game_version: meta.game_version.clone(),
             adapter_version: meta.adapter_version.clone(),
             seed,
+            fault_mask,
             first_failing_step,
             failed_assertions,
             final_hash,
@@ -984,6 +1468,7 @@ where
         witnesses.push(WitnessSummary {
             marker,
             seed,
+            fault_mask,
             step,
             score,
             final_hash,
@@ -1024,6 +1509,26 @@ fn summarize_properties<A>(
         .collect()
 }
 
+fn summarize_events<A>(assertions: &Assertions, episodes: &[Episode<A>]) -> Vec<EventSummary> {
+    assertions
+        .events()
+        .iter()
+        .map(|(name, stats)| {
+            let runs_hit = episodes
+                .iter()
+                .filter(|ep| ep.events.contains_key(name))
+                .count();
+            EventSummary {
+                name: name.clone(),
+                count: stats.count,
+                runs_hit,
+                first_step: stats.first_step,
+                last_step: stats.last_step,
+            }
+        })
+        .collect()
+}
+
 fn summarize_actions<A: std::fmt::Debug>(
     episodes: &[Episode<A>],
 ) -> (Vec<(String, usize)>, BTreeMap<String, usize>) {
@@ -1051,16 +1556,134 @@ fn summarize_episodes<A>(episodes: &[Episode<A>]) -> Vec<EpisodeSummary> {
         .iter()
         .map(|ep| EpisodeSummary {
             seed: ep.trace.seed,
+            fault_mask: ep.fault_mask,
             outcome: ep.outcome,
             reason: ep.reason.clone(),
             steps: ep.trace.steps,
             score: ep.trace.terminal_score,
             reached: ep.reached.clone(),
             first_hits: ep.first_hits.clone(),
+            events: ep.events.clone(),
             metrics: ep.metrics.clone(),
             failures: ep.failures.clone(),
         })
         .collect()
+}
+
+/// Compute statistical co-occurrence clues between each observed `always`
+/// failure and all markers, diagnostic events, and fault bits across runs.
+pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureCorrelation> {
+    let total_runs = episodes.len();
+    if total_runs == 0 {
+        return Vec::new();
+    }
+
+    let mut failure_names = BTreeSet::new();
+    let mut candidate_tags = BTreeSet::new();
+    let mut any_faults = false;
+    let mut union_fault_bits = 0_u64;
+
+    for ep in episodes {
+        for f in &ep.failures {
+            failure_names.insert(f.clone());
+        }
+        for m in &ep.reached {
+            candidate_tags.insert(m.clone());
+        }
+        for ev in ep.events.keys() {
+            candidate_tags.insert(ev.clone());
+        }
+        if ep.fault_mask != 0 {
+            any_faults = true;
+            union_fault_bits |= ep.fault_mask;
+        }
+    }
+    if any_faults {
+        candidate_tags.insert("fault:any".to_owned());
+        candidate_tags.insert("fault:none".to_owned());
+        for bit in 0..64 {
+            if (union_fault_bits & (1_u64 << bit)) != 0 {
+                candidate_tags.insert(format!("fault:bit_{bit}"));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(failure_names.len());
+    for failure in failure_names {
+        let mut failing_runs = 0_usize;
+        let mut fault_free_failures = 0_usize;
+        let mut fault_injected_failures = 0_usize;
+        for ep in episodes {
+            if ep.failures.iter().any(|f| f == &failure) {
+                failing_runs += 1;
+                if ep.fault_mask == 0 {
+                    fault_free_failures += 1;
+                } else {
+                    fault_injected_failures += 1;
+                }
+            }
+        }
+        if failing_runs == 0 {
+            continue;
+        }
+
+        let base_rate = (failing_runs as f64) / (total_runs as f64);
+        let mut clues = Vec::new();
+        for tag in &candidate_tags {
+            if tag == &failure {
+                continue;
+            }
+            let mut both = 0_usize;
+            let mut failure_only = 0_usize;
+            let mut tag_only = 0_usize;
+            for ep in episodes {
+                let has_f = ep.failures.iter().any(|f| f == &failure);
+                let has_t = episode_has_tag(ep, tag);
+                match (has_f, has_t) {
+                    (true, true) => both += 1,
+                    (true, false) => failure_only += 1,
+                    (false, true) => tag_only += 1,
+                    (false, false) => {}
+                }
+            }
+            if both == 0 {
+                continue;
+            }
+            let recall = (both as f64) / (failing_runs as f64);
+            let p_fail_given_tag = (both as f64) / ((both + tag_only) as f64);
+            let lift = if base_rate > 0.0 {
+                p_fail_given_tag / base_rate
+            } else {
+                0.0
+            };
+            clues.push(CorrelationClue {
+                tag: tag.clone(),
+                both,
+                failure_only,
+                tag_only,
+                recall,
+                lift,
+            });
+        }
+        clues.sort_by(|a, b| {
+            b.lift
+                .total_cmp(&a.lift)
+                .then_with(|| b.recall.total_cmp(&a.recall))
+                .then_with(|| b.both.cmp(&a.both))
+                .then_with(|| a.tag.cmp(&b.tag))
+        });
+        clues.truncate(MAX_CORRELATION_CLUES);
+
+        out.push(FailureCorrelation {
+            failure,
+            failing_runs,
+            total_runs,
+            fault_free_failures,
+            fault_injected_failures,
+            clues,
+        });
+    }
+    out
 }
 
 fn print_run_result(
@@ -1069,28 +1692,49 @@ fn print_run_result(
     timed_out: usize,
     no_actions: usize,
     findings: &[FindingSummary],
+    correlations: &[FailureCorrelation],
     exploration: Option<&ExplorationSummary>,
 ) -> i32 {
     if let Some(exp) = exploration {
         println!(
-            "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed)",
+            "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores)",
             exp.waves_run,
             exp.branches_run,
             exp.cells_discovered,
             exp.total_steps,
-            exp.replayed_steps
+            exp.replayed_steps,
+            exp.snapshot_restores
         );
     }
     if let Some(first) = findings.first() {
         let trace_path = out_dir.join(&first.trace_file);
         eprintln!(
-            "FAIL: {} (seed {}, first failing step {}, {} unique finding(s) across {} run(s))",
+            "FAIL: {} (seed {}, faults {:#x}, first failing step {}, {} unique finding(s) across {} run(s))",
             first.failed_assertions.join(", "),
             first.seed,
+            first.fault_mask,
             first.first_failing_step,
             findings.len(),
             episodes_run,
         );
+        if let Some(corr) = correlations.first()
+            && !corr.clues.is_empty()
+        {
+            let top: Vec<String> = corr
+                .clues
+                .iter()
+                .take(3)
+                .map(|c| {
+                    format!(
+                        "{} ({:.0}% recall, {:.2}x lift)",
+                        c.tag,
+                        c.recall * 100.0,
+                        c.lift
+                    )
+                })
+                .collect();
+            eprintln!("Clues: {}", top.join(", "));
+        }
         eprintln!("Replay: play-probe replay {}", trace_path.display());
         exit_code::ASSERTION_FAILED
     } else {
@@ -1161,7 +1805,12 @@ where
     };
 
     let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
-    let outcome = replay_checked::<E, _>(saved.seed, &saved.actions, &mut check_mut);
+    let outcome = replay_checked_with_faults::<E, _>(
+        saved.seed,
+        saved.fault_mask,
+        &saved.actions,
+        &mut check_mut,
+    );
     if let Some(bad_step) = outcome.illegal_action_at_step {
         eprintln!(
             "DIVERGENCE: recorded action at step {bad_step} is not legal in seed {}",
@@ -1179,26 +1828,37 @@ where
             return exit_code::REPLAY_DIVERGENCE;
         }
         eprintln!(
-            "REPRODUCED: {} (seed {}, step {}, hash {:#018x})",
+            "REPRODUCED: {} (seed {}, faults {:#x}, step {}, hash {:#018x})",
             outcome.failed_assertions.join(", "),
             saved.seed,
+            saved.fault_mask,
             outcome.first_failing_step.unwrap_or(outcome.trace.steps),
             outcome.final_hash
         );
         if minimize {
             let base = outcome.trace.clone();
             if let Some(shrunk) = minimize_failure(&base, max_minimize_attempts, |candidate| {
-                let res = replay_checked::<E, _>(saved.seed, candidate, &mut check_mut);
+                let res = replay_checked_with_faults::<E, _>(
+                    saved.seed,
+                    saved.fault_mask,
+                    candidate,
+                    &mut check_mut,
+                );
                 (res.illegal_action_at_step.is_none() && res.failed()).then_some(res.trace)
             }) {
-                let min_outcome =
-                    replay_checked::<E, _>(saved.seed, &shrunk.actions, &mut check_mut);
+                let min_outcome = replay_checked_with_faults::<E, _>(
+                    saved.seed,
+                    saved.fault_mask,
+                    &shrunk.actions,
+                    &mut check_mut,
+                );
                 let min_trace = SavedTrace {
                     schema_version: SCHEMA_VERSION,
                     game_name: meta.game_name.clone(),
                     game_version: meta.game_version.clone(),
                     adapter_version: meta.adapter_version.clone(),
                     seed: saved.seed,
+                    fault_mask: saved.fault_mask,
                     first_failing_step: min_outcome.first_failing_step,
                     failed_assertions: min_outcome.failed_assertions,
                     final_hash: min_outcome.final_hash,
@@ -1235,8 +1895,8 @@ where
     }
 
     println!(
-        "PASS: trace for seed {} ({} steps) passed all assertions",
-        saved.seed, outcome.trace.steps
+        "PASS: trace for seed {} (faults {:#x}, {} steps) passed all assertions",
+        saved.seed, saved.fault_mask, outcome.trace.steps
     );
     exit_code::PASS
 }
@@ -1267,7 +1927,7 @@ where
         return exit_code::RUNNER_ERROR;
     }
 
-    let mut env = E::from_seed(saved.seed);
+    let mut env = E::from_seed_with_faults(saved.seed, saved.fault_mask);
     let mut assertions = Assertions::default();
     let mut legal = Vec::new();
     assertions.at_step(0);
@@ -1318,12 +1978,14 @@ where
     let before_hash = env.state_hash();
     let before_metrics = env.metrics();
     let before_reached: BTreeSet<String> = assertions.first_hits().keys().cloned().collect();
+    let before_events: BTreeSet<String> = assertions.events().keys().cloned().collect();
     let before_failures = always_failures(&assertions);
 
     println!(
-        "INSPECT: {} seed={} step={}/{} terminal={} outcome={:?} score={:.3} hash={:#018x}",
+        "INSPECT: {} seed={} faults={:#x} step={}/{} terminal={} outcome={:?} score={:.3} hash={:#018x}",
         saved.game_name,
         saved.seed,
+        saved.fault_mask,
         target_step,
         saved.actions.len(),
         env.is_terminal(),
@@ -1343,6 +2005,14 @@ where
     if !assertions.first_hits().is_empty() {
         println!("  reached: {:?}", assertions.first_hits());
     }
+    if !assertions.events().is_empty() {
+        let evs: BTreeMap<&str, usize> = assertions
+            .events()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.first_step))
+            .collect();
+        println!("  events: {evs:?}");
+    }
     if !before_failures.is_empty() {
         println!("  failed_always: {}", before_failures.join(", "));
     }
@@ -1351,7 +2021,12 @@ where
     }
     println!("  legal_actions ({}):", legal.len());
     for (idx, act) in legal.iter().enumerate() {
-        println!("    [{idx}] {act:?}");
+        let fam = env.action_family(act);
+        if fam != 0 {
+            println!("    [{idx}] {act:?} (family {fam:#x})");
+        } else {
+            println!("    [{idx}] {act:?}");
+        }
     }
 
     if !try_actions.is_empty() {
@@ -1390,6 +2065,12 @@ where
             .filter(|name| !before_reached.contains(*name))
             .cloned()
             .collect();
+        let new_events: Vec<String> = assertions
+            .events()
+            .keys()
+            .filter(|name| !before_events.contains(*name))
+            .cloned()
+            .collect();
         let new_failures: Vec<String> = after_failures
             .iter()
             .filter(|name| !before_failures.contains(*name))
@@ -1413,6 +2094,9 @@ where
         );
         if !new_reached.is_empty() {
             println!("  new_reached: {}", new_reached.join(", "));
+        }
+        if !new_events.is_empty() {
+            println!("  new_events: {}", new_events.join(", "));
         }
         if !new_failures.is_empty() {
             println!("  new_failures: {}", new_failures.join(", "));

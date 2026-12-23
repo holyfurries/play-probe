@@ -29,18 +29,25 @@ cargo run -p play-probe --features bevy,cli --example closed_door -- \
   replay /tmp/closed-door-run/traces/seed-1.json --minimize
 ```
 
-Run Antithesis-style parallel archive-and-branch exploration on a multi-stage key-door-boss dungeon (no GPU or RL required), then time-travel inspect a finding with a counterfactual action:
+Run Antithesis-style parallel archive-and-branch exploration on a multi-stage key-door-boss dungeon (no GPU or RL required), query episodes offline, and time-travel inspect a finding with a counterfactual action:
 
 ```sh
 cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
   explore --seed 0 --episodes 8 --max-steps 80 --branches 192 --branch-steps 32 \
-  --wave-size 16 --max-hold 8 --workers 4 --out /tmp/dungeon-explore
+  --wave-size 16 --max-hold 8 --fault-bits 0x3 --workers 4 --out /tmp/dungeon-explore
+
+cargo run -p play-probe --features cli --bin play-probe -- \
+  query --root /tmp/dungeon-explore --has adjacent_to_live_boss --without never_bypass_live_boss
 
 cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
   inspect /tmp/dungeon-explore/traces/seed-6.json --at 57 --try-action 4
 ```
 
-Adapters optionally override `coverage_cell` on `Environment` / `BevyGame` for domain-specific archive buckets (such as room ID, phase, or quantized position). Otherwise `explore` automatically keys archive cells by reached `sometimes` milestones and quantized score buckets, saving shortest witness traces for every reached `sometimes` property alongside findings and top frontier cells.
+Adapters can optionally implement four zero-boilerplate hooks on `Environment` / `BevyGame`:
+- `coverage_cell` for domain-specific archive buckets (room ID, phase, quantized position); otherwise `explore` automatically keys cells by reached `sometimes` milestones and quantized score.
+- `BevySnapshotGame` / `Snapshot` (with `run_bevy_snapshot_cli` / `run_snapshot_cli`) for O(1) in-memory rewinds instead of replaying long prefixes from tick zero.
+- `action_family` for automatic Swarm action-family masking during `explore`.
+- `build_with_faults` / `from_seed_with_faults` (with `--fault-bits` / `--fault-mask`) for deterministic fault injection, paired with non-failing `assertions.event(...)` telemetry and automatic failure-cause correlation clues in `summary.json` and the dashboard.
 
 Or invoke any configured Cargo target through the thin `play-probe` wrapper:
 

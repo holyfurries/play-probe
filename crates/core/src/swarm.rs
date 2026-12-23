@@ -86,6 +86,16 @@ impl<E: Families> Environment for Swarm<E> {
             },
         )
     }
+    fn from_seed_with_faults(seed: u64, fault_mask: u64) -> Self {
+        Self::new(
+            E::from_seed_with_faults(seed, fault_mask),
+            seed,
+            Schedule {
+                mix: Mix::Half,
+                period: None,
+            },
+        )
+    }
     fn legal_actions(&self, out: &mut Vec<Self::Action>) {
         let start = out.len();
         self.inner.legal_actions(out);
@@ -132,6 +142,9 @@ impl<E: Families> Environment for Swarm<E> {
     }
     fn coverage_cell(&self) -> Option<u64> {
         self.inner.coverage_cell()
+    }
+    fn action_family(&self, action: &Self::Action) -> u64 {
+        self.inner.families(action)
     }
 }
 

@@ -42,6 +42,11 @@ pub trait Environment: Sized {
     type Action: Clone + Debug;
 
     fn from_seed(seed: u64) -> Self;
+    /// Construct an environment with deterministic fault-injection bits enabled.
+    /// Zero means normal fault-free execution.
+    fn from_seed_with_faults(seed: u64, _fault_mask: u64) -> Self {
+        Self::from_seed(seed)
+    }
     fn legal_actions(&self, out: &mut Vec<Self::Action>);
     fn step(&mut self, action: &Self::Action);
     fn is_terminal(&self) -> bool;
@@ -61,6 +66,23 @@ pub trait Environment: Sized {
     fn coverage_cell(&self) -> Option<u64> {
         None
     }
+    /// Optional Swarm action-family bitset for `action`. Zero marks a mandatory
+    /// action that is never masked out during exploration.
+    fn action_family(&self, _action: &Self::Action) -> u64 {
+        0
+    }
+}
+
+/// Optional fast in-memory state snapshot/restore for environments where
+/// replaying long action prefixes from `from_seed` is expensive.
+///
+/// Snapshots only accelerate exploration; findings and witnesses are still
+/// verified and replayed from `from_seed_with_faults` without snapshots.
+pub trait Snapshot: Environment {
+    type State: Clone + Send + 'static;
+
+    fn save_snapshot(&self) -> Self::State;
+    fn restore_snapshot(&mut self, state: &Self::State);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,12 +98,16 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Episode<A> {
     pub trace: Trace<A>,
+    #[serde(default)]
+    pub fault_mask: u64,
     pub outcome: Outcome,
     pub reason: Option<String>,
     pub metrics: BTreeMap<String, f64>,
     pub reached: Vec<String>,
     #[serde(default)]
     pub first_hits: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub events: BTreeMap<String, usize>,
     #[serde(default)]
     pub failures: Vec<String>,
     pub final_hash: u64,
@@ -90,6 +116,17 @@ impl<A> Episode<A> {
     pub fn finish<E: Environment<Action = A>>(
         env: &E,
         seed: u64,
+        actions: Vec<A>,
+        assertions: &Assertions,
+        limit: usize,
+    ) -> Self {
+        Self::finish_with_faults(env, seed, 0, actions, assertions, limit)
+    }
+
+    pub fn finish_with_faults<E: Environment<Action = A>>(
+        env: &E,
+        seed: u64,
+        fault_mask: u64,
         actions: Vec<A>,
         assertions: &Assertions,
         limit: usize,
@@ -108,6 +145,11 @@ impl<A> Episode<A> {
             .filter(|(_, s)| s.kind == PropertyKind::Sometimes && s.is_satisfied())
             .map(|(name, _)| name.clone())
             .collect();
+        let events = assertions
+            .events()
+            .iter()
+            .map(|(name, stats)| (name.clone(), stats.first_step))
+            .collect();
         Self {
             trace: Trace {
                 seed,
@@ -115,11 +157,13 @@ impl<A> Episode<A> {
                 steps,
                 terminal_score: env.score(),
             },
+            fault_mask,
             outcome,
             reason: env.end_reason(),
             metrics: env.metrics(),
             reached,
             first_hits: assertions.first_hits.clone(),
+            events,
             failures: assertions
                 .properties
                 .iter()
@@ -160,10 +204,21 @@ impl PropertyStats {
     }
 }
 
-/// Antithesis-style assertion collector for `always` invariants and `sometimes` reachability.
+/// Pre-observability telemetry stats for non-failing diagnostic events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventStats {
+    pub count: u64,
+    pub first_step: usize,
+    pub last_step: usize,
+}
+
+/// Antithesis-style assertion collector for `always` invariants, `sometimes`
+/// reachability, and non-failing diagnostic `event` telemetry.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assertions {
     properties: BTreeMap<String, PropertyStats>,
+    #[serde(default)]
+    events: BTreeMap<String, EventStats>,
     #[serde(skip)]
     first_hits: BTreeMap<String, usize>,
     #[serde(skip)]
@@ -179,6 +234,16 @@ impl Assertions {
                     assert_eq!(total.kind, stats.kind);
                     total.passed_count += stats.passed_count;
                     total.failed_count += stats.failed_count;
+                })
+                .or_insert(stats);
+        }
+        for (name, stats) in other.events {
+            self.events
+                .entry(name)
+                .and_modify(|total| {
+                    total.count += stats.count;
+                    total.first_step = total.first_step.min(stats.first_step);
+                    total.last_step = total.last_step.max(stats.last_step);
                 })
                 .or_insert(stats);
         }
@@ -198,13 +263,67 @@ impl Assertions {
         self.record(name, PropertyKind::Sometimes, condition);
     }
 
+    /// Record a non-failing observability event when `condition` holds.
+    /// Unlike `always`/`sometimes`, events never cause `is_passing()` to fail
+    /// and are surfaced for cross-run querying and failure correlation.
+    pub fn event(&mut self, name: &str, condition: bool) {
+        if !condition {
+            return;
+        }
+        let step = self.step;
+        self.events
+            .entry(name.to_owned())
+            .and_modify(|stats| {
+                stats.count += 1;
+                stats.first_step = stats.first_step.min(step);
+                stats.last_step = stats.last_step.max(step);
+            })
+            .or_insert(EventStats {
+                count: 1,
+                first_step: step,
+                last_step: step,
+            });
+    }
+
     pub fn properties(&self) -> &BTreeMap<String, PropertyStats> {
         &self.properties
+    }
+
+    /// Diagnostic observability events recorded across checked steps.
+    pub fn events(&self) -> &BTreeMap<String, EventStats> {
+        &self.events
     }
 
     /// First step at which each reached `sometimes` property became true.
     pub fn first_hits(&self) -> &BTreeMap<String, usize> {
         &self.first_hits
+    }
+
+    /// Seed reached `sometimes` milestones and observed events from an archived
+    /// prefix snapshot so downstream cells and causal correlations preserve full
+    /// trajectory history without replaying from step zero.
+    pub fn restore_prefix_history(
+        &mut self,
+        first_hits: &BTreeMap<String, usize>,
+        events: &BTreeMap<String, usize>,
+    ) {
+        for (name, &step) in first_hits {
+            self.first_hits.entry(name.clone()).or_insert(step);
+            self.properties
+                .entry(name.clone())
+                .or_insert(PropertyStats {
+                    kind: PropertyKind::Sometimes,
+                    passed_count: 1,
+                    failed_count: 0,
+                });
+        }
+        for (name, &step) in events {
+            self.events.entry(name.clone()).or_insert(EventStats {
+                count: 1,
+                first_step: step,
+                last_step: step,
+            });
+        }
     }
 
     pub fn is_passing(&self) -> bool {
@@ -690,7 +809,23 @@ where
     E::Action: PartialEq,
     F: FnMut(&E, &mut Assertions),
 {
-    let mut env = E::from_seed(seed);
+    replay_checked_with_faults::<E, F>(seed, 0, actions, check)
+}
+
+/// Replays a recorded action sequence on a fresh environment initialized via
+/// [`Environment::from_seed_with_faults`].
+pub fn replay_checked_with_faults<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    actions: &[E::Action],
+    check: &mut F,
+) -> ReplayOutcome<E::Action>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed_with_faults(seed, fault_mask);
     let mut assertions = Assertions::default();
     let mut legal = Vec::new();
     let mut executed = Vec::with_capacity(actions.len());

@@ -7,14 +7,14 @@ pub use play_probe_core as core;
 pub use play_probe_policies as policies;
 
 pub use play_probe_core::{
-    AbComparison, Assertions, CampaignConfig, CampaignReport, Environment, Episode, Outcome,
-    PairedScores, Policy, PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Trace,
-    compare_campaigns, minimize_failure, replay_checked, replay_trace, run_campaign,
-    run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
+    AbComparison, Assertions, CampaignConfig, CampaignReport, Environment, Episode, EventStats,
+    Outcome, PairedScores, Policy, PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Snapshot,
+    Trace, compare_campaigns, minimize_failure, replay_checked, replay_checked_with_faults,
+    replay_trace, run_campaign, run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
 };
 pub use play_probe_policies::explore::{
     ArchiveCell, CellKey, ExploreConfig, ExploreError, ExploreReport, MilestoneWitness, explore,
-    explore_with,
+    explore_snapshotted, explore_snapshotted_with, explore_with, verify_snapshot_roundtrip,
 };
 pub use play_probe_policies::{
     ActionPrior, GuidedMctsPolicy, Hierarchy, MctsPolicy, RandomPolicy, SearchProfile,

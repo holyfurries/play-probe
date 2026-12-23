@@ -9,7 +9,7 @@ use bevy::ecs::system::ResMut;
 use bevy::ecs::world::World;
 use play_probe::bevy::{BevyEnv, BevyGame};
 use play_probe::cli::{AdapterMeta, Summary, exit_code, run_cli_from};
-use play_probe::dashboard::handle_request;
+use play_probe::dashboard::{handle_request, handle_request_with_baseline};
 use play_probe::{Assertions, SeedRng};
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +197,7 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
             env.check(a);
             let room = env.world().resource::<RoomState>();
             a.sometimes("reached_x2", room.player_x == 2);
+            a.event("at_door_edge", room.player_x == 2);
         },
     );
     assert_eq!(code, exit_code::ASSERTION_FAILED);
@@ -204,11 +205,23 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
     let overview = handle_request(&out_dir, "/");
     assert_eq!(overview.status, 200);
     assert!(overview.body.contains("Exploration Archive &amp; Frontier"));
+    assert!(overview.body.contains("Observability Events"));
+    assert!(overview.body.contains("Failure-Cause Correlation Clues"));
+    assert!(overview.body.contains("at_door_edge"));
     assert!(overview.body.contains("witness-reached_x2.json"));
     assert!(overview.body.contains("Pre-Observability Episode Query"));
 
-    // Filter for runs that reached_x2 without failing never_cross_closed_door.
-    let filtered = handle_request(&out_dir, "/?has=reached_x2&without=never_cross_closed_door");
+    // Baseline comparison renders property + event + archive diffs.
+    let diff = handle_request_with_baseline(&out_dir, Some(&out_dir), "/");
+    assert_eq!(diff.status, 200);
+    assert!(diff.body.contains("Coverage Shift"));
+    assert!(diff.body.contains("archive cells"));
+
+    // Filter for runs that hit at_door_edge without failing never_cross_closed_door.
+    let filtered = handle_request(
+        &out_dir,
+        "/?has=at_door_edge&without=never_cross_closed_door&faults=none",
+    );
     assert_eq!(filtered.status, 200);
     assert!(filtered.body.contains("Reset"));
 
