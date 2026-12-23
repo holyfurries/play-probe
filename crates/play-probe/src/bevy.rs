@@ -85,6 +85,12 @@ pub trait BevyGame: Sized {
     fn end_reason(&self, _world: &World) -> Option<String> {
         None
     }
+
+    /// Optional coarse state cell for coverage-guided archive exploration
+    /// (for example: room ID, boss phase, or quantized spatial bucket).
+    fn coverage_cell(&self, _world: &World) -> Option<u64> {
+        None
+    }
 }
 
 /// [`Environment`] adapter that owns a single headless Bevy [`App`] and its
@@ -162,6 +168,10 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
 
     fn end_reason(&self) -> Option<String> {
         self.game.end_reason(self.app.world())
+    }
+
+    fn coverage_cell(&self) -> Option<u64> {
+        self.game.coverage_cell(self.app.world())
     }
 }
 

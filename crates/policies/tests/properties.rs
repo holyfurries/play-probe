@@ -340,3 +340,264 @@ fn strategies_persist_but_reset_between_episodes() {
     );
     assert_eq!(report.episodes[1].trace.actions[0], DeltaAction(-1));
 }
+
+#[hegel::test]
+fn sticky_policy_with_hold_one_matches_random_policy(tc: TestCase) {
+    use play_probe_policies::StickyRandomPolicy;
+    let seed_start = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let seed_count = tc.draw(gs::integers::<u64>().min_value(1).max_value(8));
+
+    let config = CampaignConfig {
+        seed_start,
+        seed_count,
+        max_steps_per_episode: 8,
+    };
+
+    let mut random = RandomPolicy;
+    let mut sticky = StickyRandomPolicy::new(1);
+    let rep_random = run_campaign::<BranchEnv, _, _>(&config, &mut random, |_, _| {});
+    let rep_sticky = run_campaign::<BranchEnv, _, _>(&config, &mut sticky, |_, _| {});
+
+    assert_eq!(rep_random.episode_scores, rep_sticky.episode_scores);
+    for (a, b) in rep_random.episodes.iter().zip(&rep_sticky.episodes) {
+        assert_eq!(a.trace.actions, b.trace.actions);
+    }
+}
+
+#[hegel::test]
+fn explore_is_deterministic_and_worker_count_independent(tc: TestCase) {
+    use play_probe_core::replay_checked;
+    use play_probe_policies::explore::{ExploreConfig, explore};
+
+    let seed_start = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let seed_count = tc.draw(gs::integers::<u64>().min_value(1).max_value(4));
+    let branches = tc.draw(gs::integers::<usize>().min_value(4).max_value(20));
+    let wave_size = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let max_hold_steps = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+
+    let base = ExploreConfig {
+        seed_start,
+        seed_count,
+        max_steps_per_episode: 5,
+        branches,
+        branch_steps: 4,
+        wave_size,
+        max_cells: 16,
+        checkpoint_interval: 2,
+        max_hold_steps,
+        workers: 1,
+    };
+
+    let check = |env: &BranchEnv, a: &mut play_probe_core::Assertions| {
+        a.always("steps_bounded", env.steps <= 5);
+        a.sometimes("positive_value", env.value > 0);
+        a.sometimes("reached_target", env.value >= env.target / 2);
+    };
+
+    let serial = explore::<BranchEnv, _>(&base, check).unwrap();
+    let parallel = explore::<BranchEnv, _>(&ExploreConfig { workers: 3, ..base }, check).unwrap();
+
+    assert_eq!(serial.waves_run, parallel.waves_run);
+    assert_eq!(serial.branches_run, parallel.branches_run);
+    assert_eq!(serial.total_steps, parallel.total_steps);
+    assert_eq!(serial.replayed_steps, parallel.replayed_steps);
+    assert_eq!(serial.score_mean.to_bits(), parallel.score_mean.to_bits());
+    assert_eq!(serial.cells.len(), parallel.cells.len());
+    assert!(serial.cells.len() <= base.max_cells);
+    assert_eq!(
+        serial.milestone_witnesses.len(),
+        parallel.milestone_witnesses.len()
+    );
+
+    for (a, b) in serial.cells.iter().zip(&parallel.cells) {
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.seed, b.seed);
+        assert_eq!(a.actions, b.actions);
+        assert_eq!(a.state_hash, b.state_hash);
+        assert_eq!(a.selections, b.selections);
+        assert_eq!(a.discoveries, b.discoveries);
+    }
+
+    // Every archived cell and witness trace must replay cleanly to its recorded hash.
+    let mut check_mut = |env: &BranchEnv, a: &mut play_probe_core::Assertions| check(env, a);
+    for cell in &serial.cells {
+        let replayed = replay_checked::<BranchEnv, _>(cell.seed, &cell.actions, &mut check_mut);
+        assert_eq!(replayed.illegal_action_at_step, None);
+        assert_eq!(replayed.final_hash, cell.state_hash);
+    }
+    for witness in serial.milestone_witnesses.values() {
+        let replayed =
+            replay_checked::<BranchEnv, _>(witness.seed, &witness.actions, &mut check_mut);
+        assert_eq!(replayed.illegal_action_at_step, None);
+        assert_eq!(replayed.final_hash, witness.state_hash);
+    }
+}
+
+#[test]
+fn explore_solves_non_monotonic_quest_and_detects_prefix_divergence() {
+    use play_probe_policies::explore::{ExploreConfig, ExploreError, explore};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone, Debug)]
+    struct QuestEnv {
+        x: i32,
+        has_key: bool,
+        gate_open: bool,
+        bug_hit: bool,
+        steps: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum QuestAct {
+        Left,
+        Right,
+        Use,
+    }
+
+    impl Environment for QuestEnv {
+        type Action = QuestAct;
+
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                x: 2,
+                has_key: false,
+                gate_open: false,
+                bug_hit: false,
+                steps: 0,
+            }
+        }
+
+        fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+            if self.x > 0 {
+                out.push(QuestAct::Left);
+            }
+            if self.x < 14 {
+                out.push(QuestAct::Right);
+            }
+            out.push(QuestAct::Use);
+        }
+
+        fn step(&mut self, action: &Self::Action) {
+            self.steps += 1;
+            match action {
+                QuestAct::Left => self.x = (self.x - 1).max(0),
+                QuestAct::Right => {
+                    let next = (self.x + 1).min(14);
+                    if self.gate_open || next != 9 {
+                        self.x = next;
+                    }
+                }
+                QuestAct::Use => {
+                    if self.x == 7 {
+                        self.has_key = true;
+                    } else if self.x == 0 && self.has_key {
+                        self.gate_open = true;
+                    } else if self.x == 13 && self.gate_open {
+                        self.bug_hit = true;
+                    }
+                }
+            }
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.bug_hit || self.steps >= 64
+        }
+
+        fn score(&self) -> f64 {
+            f64::from(self.has_key as i32 * 10 + self.gate_open as i32 * 20)
+        }
+
+        fn coverage_cell(&self) -> Option<u64> {
+            Some(
+                ((self.x / 2) as u64)
+                    | (u64::from(self.has_key) << 8)
+                    | (u64::from(self.gate_open) << 9),
+            )
+        }
+
+        fn state_hash(&self) -> u64 {
+            ((self.x as u64) << 16)
+                ^ ((self.has_key as u64) << 8)
+                ^ ((self.gate_open as u64) << 9)
+                ^ (self.steps as u64)
+        }
+    }
+
+    let report = explore::<QuestEnv, _>(
+        &ExploreConfig {
+            seed_start: 0,
+            seed_count: 4,
+            max_steps_per_episode: 64,
+            branches: 128,
+            branch_steps: 24,
+            wave_size: 16,
+            max_cells: 64,
+            checkpoint_interval: 4,
+            max_hold_steps: 8,
+            workers: 2,
+        },
+        |env, a| {
+            a.always("no_deep_bug", !env.bug_hit);
+            a.sometimes("picked_key", env.has_key);
+            a.sometimes("opened_gate", env.gate_open);
+            a.sometimes("entered_room_2", env.x > 9);
+        },
+    )
+    .unwrap();
+
+    assert!(report.milestone_witnesses.contains_key("picked_key"));
+    assert!(report.milestone_witnesses.contains_key("opened_gate"));
+    assert!(report.milestone_witnesses.contains_key("entered_room_2"));
+    assert!(!report.failing_traces.is_empty());
+    assert!(report.replayed_steps > 0);
+
+    // Adversarial: a non-deterministic environment must trigger PrefixDiverged cleanly.
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    #[derive(Clone, Debug)]
+    struct FlakyEnv {
+        steps: usize,
+        nonce: u64,
+    }
+    impl Environment for FlakyEnv {
+        type Action = u8;
+        fn from_seed(_: u64) -> Self {
+            Self {
+                steps: 0,
+                nonce: COUNTER.fetch_add(1, Ordering::Relaxed),
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<u8>) {
+            out.push(0);
+        }
+        fn step(&mut self, _: &u8) {
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.steps >= 10
+        }
+        fn score(&self) -> f64 {
+            self.steps as f64
+        }
+        fn state_hash(&self) -> u64 {
+            self.nonce ^ (self.steps as u64)
+        }
+    }
+
+    let err = explore::<FlakyEnv, _>(
+        &ExploreConfig {
+            seed_start: 0,
+            seed_count: 1,
+            max_steps_per_episode: 10,
+            branches: 8,
+            branch_steps: 4,
+            wave_size: 2,
+            max_cells: 8,
+            checkpoint_interval: 2,
+            max_hold_steps: 2,
+            workers: 1,
+        },
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExploreError::PrefixDiverged { .. }));
+}

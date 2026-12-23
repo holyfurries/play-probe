@@ -163,3 +163,58 @@ fn dashboard_renders_findings_traces_and_blocks_traversal() {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
+    let out_dir =
+        std::env::temp_dir().join(format!("play-probe-dash-explore-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    let out_str = out_dir.to_str().unwrap();
+
+    let code = run_cli_from::<BevyEnv<DashDoorGame>, _>(
+        [
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "16",
+            "--branches",
+            "24",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--out",
+            out_str,
+        ]
+        .into_iter()
+        .map(OsString::from),
+        AdapterMeta::new("dash_door", "0.1.0"),
+        |env, a| {
+            env.check(a);
+            let room = env.world().resource::<RoomState>();
+            a.sometimes("reached_x2", room.player_x == 2);
+        },
+    );
+    assert_eq!(code, exit_code::ASSERTION_FAILED);
+
+    let overview = handle_request(&out_dir, "/");
+    assert_eq!(overview.status, 200);
+    assert!(overview.body.contains("Exploration Archive &amp; Frontier"));
+    assert!(overview.body.contains("witness-reached_x2.json"));
+    assert!(overview.body.contains("Pre-Observability Episode Query"));
+
+    // Filter for runs that reached_x2 without failing never_cross_closed_door.
+    let filtered = handle_request(&out_dir, "/?has=reached_x2&without=never_cross_closed_door");
+    assert_eq!(filtered.status, 200);
+    assert!(filtered.body.contains("Reset"));
+
+    let witness_page = handle_request(&out_dir, "/trace/witness-reached_x2.json");
+    assert_eq!(witness_page.status, 200);
+    assert!(witness_page.body.contains("play-probe inspect"));
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

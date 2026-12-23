@@ -29,6 +29,19 @@ cargo run -p play-probe --features bevy,cli --example closed_door -- \
   replay /tmp/closed-door-run/traces/seed-1.json --minimize
 ```
 
+Run Antithesis-style parallel archive-and-branch exploration on a multi-stage key-door-boss dungeon (no GPU or RL required), then time-travel inspect a finding with a counterfactual action:
+
+```sh
+cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
+  explore --seed 0 --episodes 8 --max-steps 80 --branches 192 --branch-steps 32 \
+  --wave-size 16 --max-hold 8 --workers 4 --out /tmp/dungeon-explore
+
+cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
+  inspect /tmp/dungeon-explore/traces/seed-6.json --at 57 --try-action 4
+```
+
+Adapters optionally override `coverage_cell` on `Environment` / `BevyGame` for domain-specific archive buckets (such as room ID, phase, or quantized position). Otherwise `explore` automatically keys archive cells by reached `sometimes` milestones and quantized score buckets, saving shortest witness traces for every reached `sometimes` property alongside findings and top frontier cells.
+
 Or invoke any configured Cargo target through the thin `play-probe` wrapper:
 
 ```sh

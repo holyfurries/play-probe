@@ -1,4 +1,5 @@
 pub mod evolution;
+pub mod explore;
 pub mod search;
 
 use play_probe_core::{Environment, Policy, SeedRng};
@@ -52,6 +53,61 @@ pub struct RandomPolicy;
 impl<E: Environment> Policy<E> for RandomPolicy {
     fn select_action(&mut self, _env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
         rng.next_usize(actions.len())
+    }
+}
+
+/// Temporally coherent random policy that holds a chosen action for a bounded
+/// random burst before switching. Avoids Brownian-motion stalling in spatial
+/// and real-time games while degrading to [`RandomPolicy`] when
+/// `hold_steps_max == 1`.
+#[derive(Clone, Debug)]
+pub struct StickyRandomPolicy<A> {
+    hold_steps_max: usize,
+    held_action: Option<A>,
+    remaining_steps: usize,
+}
+
+impl<A> StickyRandomPolicy<A> {
+    pub fn new(hold_steps_max: usize) -> Self {
+        assert!(hold_steps_max > 0, "hold_steps_max must be positive");
+        Self {
+            hold_steps_max,
+            held_action: None,
+            remaining_steps: 0,
+        }
+    }
+
+    pub fn hold_steps_max(&self) -> usize {
+        self.hold_steps_max
+    }
+}
+
+impl<E: Environment> Policy<E> for StickyRandomPolicy<E::Action>
+where
+    E::Action: PartialEq,
+{
+    fn on_episode_start(&mut self, _seed: u64) {
+        self.held_action = None;
+        self.remaining_steps = 0;
+    }
+
+    fn select_action(&mut self, _env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
+        debug_assert!(!actions.is_empty(), "actions must not be empty");
+        if self.hold_steps_max == 1 {
+            return rng.next_usize(actions.len());
+        }
+        if self.remaining_steps > 0
+            && let Some(ref held) = self.held_action
+            && let Some(index) = actions.iter().position(|action| action == held)
+        {
+            self.remaining_steps -= 1;
+            return index;
+        }
+        let index = rng.next_usize(actions.len());
+        self.held_action = Some(actions[index].clone());
+        let burst_steps = 1 + rng.next_usize(self.hold_steps_max);
+        self.remaining_steps = burst_steps - 1;
+        index
     }
 }
 

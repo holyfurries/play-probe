@@ -34,6 +34,10 @@ name = "closed_door"
 required-features = ["bevy", "cli"]
 
 [[example]]
+name = "key_door_dungeon"
+required-features = ["bevy", "cli"]
+
+[[example]]
 name = "closed_door_learn"
 required-features = ["bevy"]
 

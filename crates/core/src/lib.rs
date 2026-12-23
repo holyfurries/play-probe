@@ -56,6 +56,11 @@ pub trait Environment: Sized {
     fn end_reason(&self) -> Option<String> {
         None
     }
+    /// Optional coarse state cell for coverage-guided archive exploration
+    /// (for example: room ID, boss phase, or quantized spatial bucket).
+    fn coverage_cell(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +200,11 @@ impl Assertions {
 
     pub fn properties(&self) -> &BTreeMap<String, PropertyStats> {
         &self.properties
+    }
+
+    /// First step at which each reached `sometimes` property became true.
+    pub fn first_hits(&self) -> &BTreeMap<String, usize> {
+        &self.first_hits
     }
 
     pub fn is_passing(&self) -> bool {

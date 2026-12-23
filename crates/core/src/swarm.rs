@@ -130,6 +130,9 @@ impl<E: Families> Environment for Swarm<E> {
     fn end_reason(&self) -> Option<String> {
         self.inner.end_reason()
     }
+    fn coverage_cell(&self) -> Option<u64> {
+        self.inner.coverage_cell()
+    }
 }
 
 /// Adapt a menu-based policy written for the original environment. Use search

@@ -125,6 +125,7 @@ impl<const FIXED: bool> BevyGame for DoorGame<FIXED> {
     fn check(&self, world: &World, assertions: &mut Assertions) {
         let room = world.resource::<RoomState>();
         assertions.always("never_cross_closed_door", !room.crossed_closed_door);
+        assertions.sometimes("opened_door", room.door_open);
     }
 
     fn state_hash(&self, world: &World) -> u64 {
@@ -250,6 +251,98 @@ fn find_replay_minimize_fix_and_detect_divergence() {
         |env, a| env.check(a),
     );
     assert_eq!(err_code, exit_code::RUNNER_ERROR);
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn explore_emits_witnesses_frontier_and_supports_time_travel_inspect() {
+    let out_dir = temp_out_dir("explore");
+    let out_str = out_dir.to_str().unwrap();
+
+    let code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "8",
+            "--max-steps",
+            "24",
+            "--branches",
+            "48",
+            "--branch-steps",
+            "12",
+            "--wave-size",
+            "8",
+            "--workers",
+            "2",
+            "--out",
+            out_str,
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(code, exit_code::ASSERTION_FAILED);
+
+    let summary: Summary =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary.mode, "explore");
+    let exploration = summary.exploration.expect("exploration summary present");
+    assert_eq!(exploration.branches_run, 48);
+    assert!(exploration.cells_discovered > 0);
+    assert!(exploration.replayed_steps > 0);
+    assert!(!summary.findings.is_empty());
+
+    let opened_witness = summary
+        .witnesses
+        .iter()
+        .find(|w| w.marker == "opened_door")
+        .expect("opened_door witness must be recorded");
+    let witness_path = out_dir.join(&opened_witness.trace_file);
+    assert!(witness_path.exists());
+
+    // Witness trace replays cleanly with PASS.
+    let witness_replay = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&["play-probe", "replay", witness_path.to_str().unwrap()]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(witness_replay, exit_code::PASS);
+
+    // Time-travel inspect at step before the failure, then try counterfactual action 0.
+    let finding = &summary.findings[0];
+    let finding_path = out_dir.join(&finding.trace_file);
+    let pre_step = finding.first_failing_step.saturating_sub(1).to_string();
+    let inspect_code = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "inspect",
+            finding_path.to_str().unwrap(),
+            "--at",
+            &pre_step,
+            "--try-action",
+            "0",
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(inspect_code, exit_code::PASS);
+
+    // Out-of-bounds --at returns runner error.
+    let bad_at = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "inspect",
+            finding_path.to_str().unwrap(),
+            "--at",
+            "9999",
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(bad_at, exit_code::RUNNER_ERROR);
 
     let _ = fs::remove_dir_all(&out_dir);
 }
