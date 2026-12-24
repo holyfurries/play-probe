@@ -187,6 +187,10 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
             "8",
             "--wave-size",
             "8",
+            "--lookahead",
+            "3",
+            "--lookahead-pct",
+            "50",
             "--out",
             out_str,
         ]
@@ -198,6 +202,8 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
             let room = env.world().resource::<RoomState>();
             a.sometimes("reached_x2", room.player_x == 2);
             a.event("at_door_edge", room.player_x == 2);
+            a.maximize("max_x", f64::from(room.player_x));
+            a.always_lte("x_under_limit", f64::from(room.player_x), 10.0);
         },
     );
     assert_eq!(code, exit_code::ASSERTION_FAILED);
@@ -205,17 +211,30 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
     let overview = handle_request(&out_dir, "/");
     assert_eq!(overview.status, 200);
     assert!(overview.body.contains("Exploration Archive &amp; Frontier"));
+    assert!(overview.body.contains("lookahead probes"));
+    assert!(
+        overview
+            .body
+            .contains("Numeric Guidance &amp; Safety Margins")
+    );
+    assert!(overview.body.contains("guidance-max_x.json"));
+    assert!(overview.body.contains("x_under_limit"));
     assert!(overview.body.contains("Observability Events"));
     assert!(overview.body.contains("Failure-Cause Correlation Clues"));
     assert!(overview.body.contains("at_door_edge"));
     assert!(overview.body.contains("witness-reached_x2.json"));
     assert!(overview.body.contains("Pre-Observability Episode Query"));
 
-    // Baseline comparison renders property + event + archive diffs.
+    // Baseline comparison renders property + guidance + event + archive diffs.
     let diff = handle_request_with_baseline(&out_dir, Some(&out_dir), "/");
     assert_eq!(diff.status, 200);
     assert!(diff.body.contains("Coverage Shift"));
     assert!(diff.body.contains("archive cells"));
+    assert!(diff.body.contains("guidance (max)"));
+
+    let guidance_page = handle_request(&out_dir, "/trace/guidance-max_x.json");
+    assert_eq!(guidance_page.status, 200);
+    assert!(guidance_page.body.contains("play-probe inspect"));
 
     // Filter for runs that hit at_door_edge without failing never_cross_closed_door.
     let filtered = handle_request(

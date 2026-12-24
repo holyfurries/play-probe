@@ -116,6 +116,8 @@ pub struct Episode<A> {
     #[serde(default)]
     pub events: BTreeMap<String, usize>,
     #[serde(default)]
+    pub guidance: BTreeMap<String, GuidanceStats>,
+    #[serde(default)]
     pub failures: Vec<String>,
     pub final_hash: u64,
 }
@@ -171,6 +173,7 @@ impl<A> Episode<A> {
             reached,
             first_hits: assertions.first_hits.clone(),
             events,
+            guidance: assertions.guidance.clone(),
             failures: assertions
                 .properties
                 .iter()
@@ -219,13 +222,78 @@ pub struct EventStats {
     pub last_step: usize,
 }
 
+/// Optimization direction for Antithesis-style numeric and boolean guidance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuidanceDirection {
+    Maximize,
+    Minimize,
+}
+
+impl GuidanceDirection {
+    /// Returns `true` when `candidate` is strictly better than `reference`.
+    pub fn is_better(self, candidate: f64, reference: f64) -> bool {
+        if !candidate.is_finite() {
+            return false;
+        }
+        if !reference.is_finite() {
+            return true;
+        }
+        match self {
+            Self::Maximize => candidate > reference,
+            Self::Minimize => candidate < reference,
+        }
+    }
+
+    /// Signed improvement from `base` to `current` (positive means progress in `self`).
+    pub fn improvement(self, base: f64, current: f64) -> f64 {
+        if !base.is_finite() || !current.is_finite() {
+            return 0.0;
+        }
+        match self {
+            Self::Maximize => current - base,
+            Self::Minimize => base - current,
+        }
+    }
+}
+
+/// High-water-mark and safety-margin statistics for a numeric or boolean guidance signal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GuidanceStats {
+    pub direction: GuidanceDirection,
+    /// Best finite value observed in `direction` (`max` for Maximize, `min` for Minimize).
+    pub best: f64,
+    /// Earliest step at which `best` was observed.
+    pub best_step: usize,
+    /// Latest finite value observed on the most recent checked state.
+    #[serde(default)]
+    pub latest: f64,
+    /// Optional safety ceiling or reachability threshold (`limit` or `target`).
+    #[serde(default)]
+    pub target: Option<f64>,
+    /// Number of finite samples recorded.
+    pub samples: u64,
+}
+
+impl GuidanceStats {
+    /// Signed distance from `target` in `direction`: `>= 0` means target reached or ceiling met/breached.
+    pub fn margin_to_target(&self) -> Option<f64> {
+        let target = self.target?;
+        if !self.best.is_finite() || !target.is_finite() {
+            return None;
+        }
+        Some(self.direction.improvement(target, self.best))
+    }
+}
+
 /// Antithesis-style assertion collector for `always` invariants, `sometimes`
-/// reachability, and non-failing diagnostic `event` telemetry.
+/// reachability, numeric/boolean guidance, and non-failing diagnostic `event` telemetry.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assertions {
     properties: BTreeMap<String, PropertyStats>,
     #[serde(default)]
     events: BTreeMap<String, EventStats>,
+    #[serde(default)]
+    guidance: BTreeMap<String, GuidanceStats>,
     #[serde(skip)]
     first_hits: BTreeMap<String, usize>,
     #[serde(skip)]
@@ -254,6 +322,25 @@ impl Assertions {
                 })
                 .or_insert(stats);
         }
+        for (name, stats) in other.guidance {
+            self.guidance
+                .entry(name)
+                .and_modify(|total| {
+                    assert_eq!(total.direction, stats.direction);
+                    if stats.direction.is_better(stats.best, total.best) {
+                        total.best = stats.best;
+                        total.best_step = stats.best_step;
+                    } else if stats.best.to_bits() == total.best.to_bits() {
+                        total.best_step = total.best_step.min(stats.best_step);
+                    }
+                    total.latest = stats.latest;
+                    if total.target.is_none() {
+                        total.target = stats.target;
+                    }
+                    total.samples += stats.samples;
+                })
+                .or_insert(stats);
+        }
     }
     pub fn always(&mut self, name: &str, condition: bool) {
         self.record(name, PropertyKind::Always, condition);
@@ -268,6 +355,98 @@ impl Assertions {
             self.first_hits.insert(name.to_owned(), self.step);
         }
         self.record(name, PropertyKind::Sometimes, condition);
+    }
+
+    /// Record pure non-failing guidance instructing exploration to push `value` higher.
+    pub fn maximize(&mut self, name: &str, value: f64) {
+        self.record_guidance(name, GuidanceDirection::Maximize, value, None);
+    }
+
+    /// Record pure non-failing guidance instructing exploration to push `value` lower.
+    pub fn minimize(&mut self, name: &str, value: f64) {
+        self.record_guidance(name, GuidanceDirection::Minimize, value, None);
+    }
+
+    /// Numeric `always` invariant (`value < limit`) with adversarial guidance pushing `value` up.
+    pub fn always_lt(&mut self, name: &str, value: f64, limit: f64) {
+        let ok = value.is_finite() && limit.is_finite() && value < limit;
+        self.always(name, ok);
+        self.record_guidance(name, GuidanceDirection::Maximize, value, Some(limit));
+    }
+
+    /// Numeric `always` invariant (`value <= limit`) with adversarial guidance pushing `value` up.
+    pub fn always_lte(&mut self, name: &str, value: f64, limit: f64) {
+        let ok = value.is_finite() && limit.is_finite() && value <= limit;
+        self.always(name, ok);
+        self.record_guidance(name, GuidanceDirection::Maximize, value, Some(limit));
+    }
+
+    /// Numeric `always` invariant (`value > limit`) with adversarial guidance pushing `value` down.
+    pub fn always_gt(&mut self, name: &str, value: f64, limit: f64) {
+        let ok = value.is_finite() && limit.is_finite() && value > limit;
+        self.always(name, ok);
+        self.record_guidance(name, GuidanceDirection::Minimize, value, Some(limit));
+    }
+
+    /// Numeric `always` invariant (`value >= limit`) with adversarial guidance pushing `value` down.
+    pub fn always_gte(&mut self, name: &str, value: f64, limit: f64) {
+        let ok = value.is_finite() && limit.is_finite() && value >= limit;
+        self.always(name, ok);
+        self.record_guidance(name, GuidanceDirection::Minimize, value, Some(limit));
+    }
+
+    /// Numeric `sometimes` goal (`value > target`) with constructive guidance pushing `value` up.
+    pub fn sometimes_gt(&mut self, name: &str, value: f64, target: f64) {
+        let ok = value.is_finite() && target.is_finite() && value > target;
+        self.sometimes(name, ok);
+        self.record_guidance(name, GuidanceDirection::Maximize, value, Some(target));
+    }
+
+    /// Numeric `sometimes` goal (`value >= target`) with constructive guidance pushing `value` up.
+    pub fn sometimes_gte(&mut self, name: &str, value: f64, target: f64) {
+        let ok = value.is_finite() && target.is_finite() && value >= target;
+        self.sometimes(name, ok);
+        self.record_guidance(name, GuidanceDirection::Maximize, value, Some(target));
+    }
+
+    /// Numeric `sometimes` goal (`value < target`) with constructive guidance pushing `value` down.
+    pub fn sometimes_lt(&mut self, name: &str, value: f64, target: f64) {
+        let ok = value.is_finite() && target.is_finite() && value < target;
+        self.sometimes(name, ok);
+        self.record_guidance(name, GuidanceDirection::Minimize, value, Some(target));
+    }
+
+    /// Numeric `sometimes` goal (`value <= target`) with constructive guidance pushing `value` down.
+    pub fn sometimes_lte(&mut self, name: &str, value: f64, target: f64) {
+        let ok = value.is_finite() && target.is_finite() && value <= target;
+        self.sometimes(name, ok);
+        self.record_guidance(name, GuidanceDirection::Minimize, value, Some(target));
+    }
+
+    /// Antithesis-style boolean guidance: requires all `clauses` to hold simultaneously
+    /// at least once, guiding exploration by maximizing the count of satisfied clauses.
+    pub fn sometimes_all(&mut self, name: &str, clauses: &[(&str, bool)]) {
+        let satisfied = clauses.iter().filter(|(_, ok)| *ok).count();
+        self.sometimes(name, !clauses.is_empty() && satisfied == clauses.len());
+        self.record_guidance(
+            name,
+            GuidanceDirection::Maximize,
+            satisfied as f64,
+            Some(clauses.len() as f64),
+        );
+    }
+
+    /// Antithesis-style boolean guidance: requires at least one clause to hold on every
+    /// step, guiding exploration adversarially by minimizing the count of satisfied clauses.
+    pub fn always_some(&mut self, name: &str, clauses: &[(&str, bool)]) {
+        let satisfied = clauses.iter().filter(|(_, ok)| *ok).count();
+        self.always(name, satisfied > 0);
+        self.record_guidance(
+            name,
+            GuidanceDirection::Minimize,
+            satisfied as f64,
+            Some(0.0),
+        );
     }
 
     /// Record a non-failing observability event when `condition` holds.
@@ -301,18 +480,24 @@ impl Assertions {
         &self.events
     }
 
+    /// Numeric and boolean guidance high-water marks and safety margins.
+    pub fn guidance(&self) -> &BTreeMap<String, GuidanceStats> {
+        &self.guidance
+    }
+
     /// First step at which each reached `sometimes` property became true.
     pub fn first_hits(&self) -> &BTreeMap<String, usize> {
         &self.first_hits
     }
 
-    /// Seed reached `sometimes` milestones and observed events from an archived
-    /// prefix snapshot so downstream cells and causal correlations preserve full
-    /// trajectory history without replaying from step zero.
+    /// Seed reached `sometimes` milestones, observed events, and guidance records
+    /// from an archived prefix snapshot so downstream cells and correlations
+    /// preserve full trajectory history without replaying from step zero.
     pub fn restore_prefix_history(
         &mut self,
         first_hits: &BTreeMap<String, usize>,
         events: &BTreeMap<String, usize>,
+        guidance: &BTreeMap<String, GuidanceStats>,
     ) {
         for (name, &step) in first_hits {
             self.first_hits.entry(name.clone()).or_insert(step);
@@ -331,10 +516,57 @@ impl Assertions {
                 last_step: step,
             });
         }
+        for (name, stats) in guidance {
+            self.guidance
+                .entry(name.clone())
+                .or_insert_with(|| GuidanceStats {
+                    samples: stats.samples.min(1),
+                    ..stats.clone()
+                });
+        }
     }
 
     pub fn is_passing(&self) -> bool {
         self.properties.values().all(PropertyStats::is_satisfied)
+    }
+
+    fn record_guidance(
+        &mut self,
+        name: &str,
+        direction: GuidanceDirection,
+        value: f64,
+        target: Option<f64>,
+    ) {
+        if !value.is_finite() {
+            return;
+        }
+        let clean_target = target.filter(|t| t.is_finite());
+        let step = self.step;
+        self.guidance
+            .entry(name.to_owned())
+            .and_modify(|stats| {
+                debug_assert_eq!(
+                    stats.direction, direction,
+                    "guidance direction mismatch for {name}"
+                );
+                if direction.is_better(value, stats.best) {
+                    stats.best = value;
+                    stats.best_step = step;
+                }
+                stats.latest = value;
+                if stats.target.is_none() {
+                    stats.target = clean_target;
+                }
+                stats.samples += 1;
+            })
+            .or_insert(GuidanceStats {
+                direction,
+                best: value,
+                best_step: step,
+                latest: value,
+                target: clean_target,
+                samples: 1,
+            });
     }
 
     fn record(&mut self, name: &str, kind: PropertyKind, condition: bool) {

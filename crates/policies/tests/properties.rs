@@ -693,6 +693,217 @@ fn explore_snapshotted_matches_prefix_replay_with_zero_replayed_steps(tc: TestCa
     }
 }
 
+#[hegel::test]
+fn explore_lookahead_matches_across_snapshots_and_workers(tc: TestCase) {
+    use play_probe_policies::explore::{ExploreConfig, explore, explore_snapshotted};
+
+    let seed_start = tc.draw(gs::integers::<u64>().min_value(0).max_value(5_000));
+    let seed_count = tc.draw(gs::integers::<u64>().min_value(1).max_value(3));
+    let branches = tc.draw(gs::integers::<usize>().min_value(6).max_value(14));
+    let wave_size = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+    let lookahead_samples = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+    let lookahead_horizon = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let lookahead_percent = tc.draw(gs::integers::<u8>().min_value(25).max_value(100));
+
+    let base = ExploreConfig {
+        seed_start,
+        seed_count,
+        max_steps_per_episode: 5,
+        branches,
+        branch_steps: 3,
+        wave_size,
+        max_cells: 16,
+        checkpoint_interval: 2,
+        max_hold_steps: 4,
+        swarm: true,
+        fault_bits: 0,
+        lookahead_samples,
+        lookahead_horizon,
+        lookahead_percent,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+
+    let check = |env: &BranchEnv, a: &mut play_probe_core::Assertions| {
+        a.always_lte("value_bounded", f64::from(env.value), 12.0);
+        a.sometimes_gte("high_value", f64::from(env.value), f64::from(env.target));
+        a.maximize("peak_value", f64::from(env.value));
+        a.minimize("dist_to_target", f64::from((env.value - env.target).abs()));
+    };
+
+    let prefix = explore::<BranchEnv, _>(&base, check).unwrap();
+    let snap_serial = explore_snapshotted::<BranchEnv, _>(&base, check).unwrap();
+    let snap_parallel =
+        explore_snapshotted::<BranchEnv, _>(&ExploreConfig { workers: 2, ..base }, check).unwrap();
+
+    assert_eq!(snap_serial.replayed_steps, 0);
+    assert_eq!(snap_parallel.replayed_steps, 0);
+    assert!(snap_serial.lookahead_probes > 0);
+    assert_eq!(prefix.lookahead_probes, snap_serial.lookahead_probes);
+    assert_eq!(snap_serial.lookahead_probes, snap_parallel.lookahead_probes);
+    assert_eq!(prefix.total_steps, snap_serial.total_steps);
+    assert_eq!(snap_serial.total_steps, snap_parallel.total_steps);
+    assert_eq!(
+        prefix.score_mean.to_bits(),
+        snap_serial.score_mean.to_bits()
+    );
+    assert_eq!(
+        snap_serial.score_mean.to_bits(),
+        snap_parallel.score_mean.to_bits()
+    );
+    assert_eq!(prefix.cells.len(), snap_serial.cells.len());
+    assert_eq!(snap_serial.cells.len(), snap_parallel.cells.len());
+    assert_eq!(
+        prefix.guidance_witnesses.len(),
+        snap_serial.guidance_witnesses.len()
+    );
+    assert_eq!(
+        snap_serial.guidance_witnesses.len(),
+        snap_parallel.guidance_witnesses.len()
+    );
+
+    for ((k1, w1), (k2, w2)) in prefix
+        .guidance_witnesses
+        .iter()
+        .zip(&snap_serial.guidance_witnesses)
+    {
+        assert_eq!(k1, k2);
+        assert_eq!(w1.best.to_bits(), w2.best.to_bits());
+        assert_eq!(w1.step, w2.step);
+        assert_eq!(w1.seed, w2.seed);
+        assert_eq!(w1.actions, w2.actions);
+        assert_eq!(w1.state_hash, w2.state_hash);
+    }
+    for (a, b) in snap_serial.episodes.iter().zip(&snap_parallel.episodes) {
+        assert_eq!(a.trace.actions, b.trace.actions);
+        assert_eq!(a.final_hash, b.final_hash);
+    }
+    for (a, b) in prefix.episodes.iter().zip(&snap_serial.episodes) {
+        assert_eq!(a.trace.actions, b.trace.actions);
+        assert_eq!(a.final_hash, b.final_hash);
+        assert_eq!(a.reached, b.reached);
+    }
+}
+
+#[test]
+fn guidance_and_lookahead_find_adversarial_numeric_boundary_faster_than_random() {
+    use play_probe_core::{Snapshot, replay_checked};
+    use play_probe_policies::explore::{ExploreConfig, explore_snapshotted};
+
+    // Environment with 12 legal actions where only action `secret_climb` increases `pressure`
+    // toward an adversarial `always_lte("pressure_bounded", pressure, 10.0)` bug boundary.
+    // All other actions are decoys that reset or stagnate `pressure`.
+    #[derive(Clone, Debug)]
+    struct PressureEnv {
+        pressure: i32,
+        steps: usize,
+        secret: u8,
+    }
+    impl Environment for PressureEnv {
+        type Action = u8;
+        fn from_seed(seed: u64) -> Self {
+            Self {
+                pressure: 0,
+                steps: 0,
+                secret: ((seed % 11) + 1) as u8,
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<u8>) {
+            for a in 0..12_u8 {
+                out.push(a);
+            }
+        }
+        fn step(&mut self, action: &u8) {
+            self.steps += 1;
+            if *action == self.secret {
+                self.pressure += 1;
+            } else {
+                self.pressure = (self.pressure - 1).max(0);
+            }
+        }
+        fn is_terminal(&self) -> bool {
+            self.steps >= 24 || self.pressure > 10
+        }
+        fn score(&self) -> f64 {
+            // Flat score so guidance (not env.score()) must drive discovery!
+            0.0
+        }
+        fn coverage_cell(&self) -> Option<u64> {
+            Some(self.pressure as u64)
+        }
+        fn state_hash(&self) -> u64 {
+            ((self.pressure as u64) << 16) ^ ((self.secret as u64) << 8) ^ (self.steps as u64)
+        }
+    }
+    impl Snapshot for PressureEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self) {
+            *self = state.clone();
+        }
+    }
+
+    let check = |env: &PressureEnv, a: &mut play_probe_core::Assertions| {
+        a.always_lte("pressure_bounded", f64::from(env.pressure), 10.0);
+        a.sometimes_all(
+            "stages_hit",
+            &[
+                ("p3", env.pressure >= 3),
+                ("p6", env.pressure >= 6),
+                ("p9", env.pressure >= 9),
+            ],
+        );
+    };
+
+    let random_cfg = ExploreConfig {
+        seed_start: 1,
+        seed_count: 1,
+        max_steps_per_episode: 24,
+        branches: 24,
+        branch_steps: 12,
+        wave_size: 4,
+        max_cells: 32,
+        checkpoint_interval: 6,
+        max_hold_steps: 2,
+        swarm: false,
+        fault_bits: 0,
+        lookahead_samples: 0,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+    let random_report = explore_snapshotted::<PressureEnv, _>(&random_cfg, check).unwrap();
+
+    let guided_cfg = ExploreConfig {
+        lookahead_samples: 8,
+        lookahead_horizon: 2,
+        lookahead_percent: 75,
+        ..random_cfg
+    };
+    let guided_report = explore_snapshotted::<PressureEnv, _>(&guided_cfg, check).unwrap();
+
+    assert!(guided_report.lookahead_probes > 0);
+    assert!(
+        guided_report.assertions.guidance()["pressure_bounded"].best
+            > random_report.assertions.guidance()["pressure_bounded"].best,
+        "guided lookahead must push adversarial always_lte higher than random"
+    );
+    assert!(
+        !guided_report.failing_traces.is_empty(),
+        "guided lookahead must break the hidden pressure > 10 invariant"
+    );
+    assert!(guided_report.milestone_witnesses.contains_key("stages_hit"));
+
+    // Every guidance witness replays cleanly to its recorded hash.
+    let mut check_mut = |env: &PressureEnv, a: &mut play_probe_core::Assertions| check(env, a);
+    for gw in guided_report.guidance_witnesses.values() {
+        let replayed = replay_checked::<PressureEnv, _>(gw.seed, &gw.actions, &mut check_mut);
+        assert_eq!(replayed.illegal_action_at_step, None);
+        assert_eq!(replayed.final_hash, gw.state_hash);
+    }
+}
+
 #[test]
 fn explore_detects_buggy_snapshot_and_samples_faults_and_swarm_families() {
     use play_probe_core::Snapshot;

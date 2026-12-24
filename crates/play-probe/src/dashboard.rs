@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 
-use play_probe_core::PropertyKind;
+use play_probe_core::{GuidanceDirection, PropertyKind};
 use rstml_ssr::{TrustedHtml, html};
 use serde_json::Value;
 
@@ -377,6 +377,9 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
             exp.snapshot_restores,
             exp.elapsed_ms
         );
+        if exp.lookahead_probes > 0 {
+            stats_line.push_str(&format!(" · {} lookahead probes", exp.lookahead_probes));
+        }
         if exp.corpus_traces > 0 {
             stats_line.push_str(&format!(
                 " · corpus: {} traces ({} cells seeded, {} truncated)",
@@ -452,7 +455,91 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
         }
     });
 
-    // 3. Diagnostic observability events (non-failing telemetry)
+    // 3. Numeric & Boolean Guidance / Safety Margins
+    let guidance_section = (!summary.guidance.is_empty()).then(|| {
+        let rows: Vec<_> = summary
+            .guidance
+            .iter()
+            .map(|g| {
+                let dir_label = match g.direction {
+                    GuidanceDirection::Maximize => "maximize",
+                    GuidanceDirection::Minimize => "minimize",
+                };
+                let best_str = format!("{:.2}", g.best);
+                let target_str = g
+                    .target
+                    .map_or_else(|| "—".to_owned(), |t| format!("{t:.2}"));
+                let margin_str = g
+                    .margin
+                    .map_or_else(|| "—".to_owned(), |m| format!("{m:+.2}"));
+                let coverage = if summary.episodes_run > 0 {
+                    format!("{}/{}", g.runs_hit, summary.episodes_run)
+                } else {
+                    "0/0".to_owned()
+                };
+                let witness_cell = match (&g.trace_file, g.best_seed, g.best_step) {
+                    (Some(tf), Some(seed), Some(step)) => {
+                        let href = trace_href(tf);
+                        let label = if g.best_fault_mask != 0 {
+                            format!(
+                                "seed {seed} @ step {step} (faults {:#x})",
+                                g.best_fault_mask
+                            )
+                        } else {
+                            format!("seed {seed} @ step {step}")
+                        };
+                        html! { <a href={href}>{label}</a> }
+                    }
+                    (None, Some(seed), Some(step)) => {
+                        let label = if g.best_fault_mask != 0 {
+                            format!(
+                                "seed {seed} @ step {step} (faults {:#x})",
+                                g.best_fault_mask
+                            )
+                        } else {
+                            format!("seed {seed} @ step {step}")
+                        };
+                        html! { {label} }
+                    }
+                    _ => html! { "—" },
+                };
+                html! {
+                    <tr>
+                        <td><code>{dir_label}</code></td>
+                        <td><code>{&g.name}</code></td>
+                        <td><code>{best_str}</code></td>
+                        <td><code>{target_str}</code></td>
+                        <td><code>{margin_str}</code></td>
+                        <td>{coverage}</td>
+                        <td>{g.samples}</td>
+                        <td>{witness_cell}</td>
+                    </tr>
+                }
+            })
+            .collect();
+        html! {
+            <section>
+                <h2>"Numeric Guidance & Safety Margins"</h2>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>"Direction"</th>
+                            <th>"Signal"</th>
+                            <th>"Best"</th>
+                            <th>"Target / Limit"</th>
+                            <th>"Margin"</th>
+                            <th>"Runs"</th>
+                            <th>"Samples"</th>
+                            <th>"Peak Witness"</th>
+                        </tr>
+                    </thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </section>
+        }
+    });
+
+    // 4. Diagnostic observability events (non-failing telemetry)
     let events_section = (!summary.events.is_empty()).then(|| {
         let rows: Vec<_> = summary
             .events
@@ -770,6 +857,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                         <tbody>{prop_rows}</tbody>
                     </table>
                 </section>
+                {guidance_section}
                 {events_section}
                 <section>
                     <h2>"Findings"</h2>
@@ -937,6 +1025,68 @@ fn render_ab_section(base: &Summary, cur: &Summary) -> rstml_ssr::RenderResult<r
                 <td><code>{name}</code></td>
                 <td><code>{status_change}</code></td>
                 <td><code>{rate_change}</code></td>
+            </tr>
+        });
+    }
+
+    let base_guidance: BTreeMap<&str, (GuidanceDirection, f64, Option<f64>)> = base
+        .guidance
+        .iter()
+        .map(|g| (g.name.as_str(), (g.direction, g.best, g.target)))
+        .collect();
+    let cur_guidance: BTreeMap<&str, (GuidanceDirection, f64, Option<f64>)> = cur
+        .guidance
+        .iter()
+        .map(|g| (g.name.as_str(), (g.direction, g.best, g.target)))
+        .collect();
+    let all_guidance_names: BTreeSet<&str> = base_guidance
+        .keys()
+        .chain(cur_guidance.keys())
+        .copied()
+        .collect();
+    for name in all_guidance_names {
+        let b = base_guidance.get(name).copied();
+        let c = cur_guidance.get(name).copied();
+        let (kind_str, status_change, shift) = match (b, c) {
+            (Some((_, bb, _)), Some((dir, cb, tgt))) => {
+                let ks = match dir {
+                    GuidanceDirection::Maximize => "guidance (max)",
+                    GuidanceDirection::Minimize => "guidance (min)",
+                };
+                let gain = dir.improvement(bb, cb);
+                let sc = if gain > f64::EPSILON {
+                    "IMPROVED"
+                } else if gain < -f64::EPSILON {
+                    "REGRESSED"
+                } else {
+                    "UNCHANGED"
+                };
+                let suffix = tgt.map_or_else(String::new, |t| format!(" [target {t:.2}]"));
+                (ks, sc, format!("{bb:.2} -> {cb:.2} ({gain:+.2}){suffix}"))
+            }
+            (None, Some((dir, cb, tgt))) => {
+                let ks = match dir {
+                    GuidanceDirection::Maximize => "guidance (max)",
+                    GuidanceDirection::Minimize => "guidance (min)",
+                };
+                let suffix = tgt.map_or_else(String::new, |t| format!(" [target {t:.2}]"));
+                (ks, "NEW", format!("— -> {cb:.2}{suffix}"))
+            }
+            (Some((dir, bb, _)), None) => {
+                let ks = match dir {
+                    GuidanceDirection::Maximize => "guidance (max)",
+                    GuidanceDirection::Minimize => "guidance (min)",
+                };
+                (ks, "REMOVED", format!("{bb:.2} -> —"))
+            }
+            (None, None) => continue,
+        };
+        diff_rows.push(html! {
+            <tr>
+                <td><code>{kind_str}</code></td>
+                <td><code>{name}</code></td>
+                <td><code>{status_change}</code></td>
+                <td><code>{shift}</code></td>
             </tr>
         });
     }

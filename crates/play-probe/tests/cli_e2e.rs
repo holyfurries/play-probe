@@ -544,3 +544,98 @@ fn corpus_resumption_duration_stop_on_fail_and_batch_replay() {
     let _ = fs::remove_dir_all(&run1);
     let _ = fs::remove_dir_all(&run2);
 }
+
+#[test]
+fn explore_lookahead_and_guidance_emits_traces_margins_and_replays_cleanly() {
+    let out_dir = temp_out_dir("guidance-lookahead");
+
+    let check = |env: &BevyEnv<DoorGame<true>>, a: &mut Assertions| {
+        env.check(a);
+        let state = env.world().resource::<RoomState>();
+        a.always_lte("pos_within_bounds", f64::from(state.player_x), 6.0);
+        a.maximize("furthest_x", f64::from(state.player_x));
+        a.sometimes_all(
+            "progress_clauses",
+            &[
+                ("moved", state.player_x >= 1),
+                ("reached_door", state.player_x >= 2),
+                ("unlocked", state.door_open),
+            ],
+        );
+    };
+
+    let code = run_snapshot_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "20",
+            "--branches",
+            "24",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--lookahead",
+            "3",
+            "--lookahead-horizon",
+            "2",
+            "--lookahead-pct",
+            "50",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ]),
+        meta(),
+        check,
+    );
+    assert_eq!(code, exit_code::PASS);
+
+    let summary: Summary =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("summary.json")).unwrap()).unwrap();
+    let exp = summary.exploration.expect("exploration summary");
+    assert!(exp.lookahead_probes > 0);
+    assert_eq!(exp.replayed_steps, 0);
+    assert!(
+        summary
+            .guidance
+            .iter()
+            .any(|g| g.name == "pos_within_bounds" && g.target == Some(6.0))
+    );
+    let furthest = summary
+        .guidance
+        .iter()
+        .find(|g| g.name == "furthest_x")
+        .expect("furthest_x guidance");
+    assert!(furthest.best >= 2.0);
+    let trace_rel = furthest
+        .trace_file
+        .as_deref()
+        .expect("guidance witness trace file");
+    assert!(out_dir.join(trace_rel).is_file());
+
+    // Batch replay over the entire output directory (including guidance-*.json traces) passes cleanly.
+    let batch = run_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&["play-probe", "replay", out_dir.to_str().unwrap()]),
+        meta(),
+        check,
+    );
+    assert_eq!(batch, exit_code::PASS);
+
+    // Inspecting a saved guidance trace also works cleanly.
+    let inspect = run_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&[
+            "play-probe",
+            "inspect",
+            out_dir.join(trace_rel).to_str().unwrap(),
+        ]),
+        meta(),
+        check,
+    );
+    assert_eq!(inspect, exit_code::PASS);
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

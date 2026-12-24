@@ -9,12 +9,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use play_probe_core::{
-    Assertions, CampaignConfig, Environment, Episode, Outcome, PropertyKind, Snapshot,
-    minimize_failure, replay_checked_with_faults, run_campaign_parallel_with,
+    Assertions, CampaignConfig, Environment, Episode, GuidanceDirection, Outcome, PropertyKind,
+    Snapshot, minimize_failure, replay_checked_with_faults, run_campaign_parallel_with,
 };
 use play_probe_policies::explore::{
-    CorpusTrace, ExploreConfig, ExploreError, ExploreReport, explore_snapshotted_with_corpus,
-    explore_with_corpus,
+    CorpusTrace, ExploreConfig, ExploreError, ExploreReport, GuidanceWitness,
+    explore_snapshotted_with_corpus, explore_with_corpus,
 };
 use play_probe_policies::{RandomPolicy, StickyRandomPolicy};
 use serde::de::DeserializeOwned;
@@ -116,6 +116,8 @@ pub struct ExplorationSummary {
     #[serde(default)]
     pub snapshot_restores: u64,
     #[serde(default)]
+    pub lookahead_probes: u64,
+    #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
     pub corpus_traces: usize,
@@ -125,6 +127,27 @@ pub struct ExplorationSummary {
     pub corpus_truncated: usize,
     pub cells_discovered: usize,
     pub frontier: Vec<CellSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuidanceSummary {
+    pub name: String,
+    pub direction: GuidanceDirection,
+    pub best: f64,
+    #[serde(default)]
+    pub target: Option<f64>,
+    #[serde(default)]
+    pub margin: Option<f64>,
+    pub samples: u64,
+    pub runs_hit: usize,
+    #[serde(default)]
+    pub best_seed: Option<u64>,
+    #[serde(default)]
+    pub best_fault_mask: u64,
+    #[serde(default)]
+    pub best_step: Option<usize>,
+    #[serde(default)]
+    pub trace_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,6 +233,8 @@ pub struct Summary {
     pub score_max: f64,
     #[serde(default)]
     pub properties: Vec<PropertySummary>,
+    #[serde(default)]
+    pub guidance: Vec<GuidanceSummary>,
     #[serde(default)]
     pub events: Vec<EventSummary>,
     #[serde(default)]
@@ -514,6 +539,15 @@ enum Command {
         /// Disable in-memory snapshot fast-path on `Snapshot` targets (forces prefix replay).
         #[arg(long)]
         no_snapshots: bool,
+        /// Candidate actions probed per decision on lookahead branches (0 disables lookahead).
+        #[arg(long, default_value_t = 0)]
+        lookahead: usize,
+        /// Action-hold horizon in steps for each lookahead probe.
+        #[arg(long, default_value_t = 1)]
+        lookahead_horizon: usize,
+        /// Percentage of exploration branches using guided lookahead (`0..=100`).
+        #[arg(long, default_value_t = 25)]
+        lookahead_pct: u8,
         /// Optional wall-clock time budget checked cleanly between waves (e.g. `500ms`, `30s`, `2m`).
         #[arg(long, value_parser = parse_duration_ms)]
         duration: Option<u64>,
@@ -672,6 +706,9 @@ where
             no_swarm,
             fault_bits,
             no_snapshots,
+            lookahead,
+            lookahead_horizon,
+            lookahead_pct,
             duration,
             stop_on_fail,
             corpus,
@@ -690,6 +727,9 @@ where
                 max_hold,
                 !no_swarm,
                 fault_bits,
+                lookahead,
+                lookahead_horizon,
+                lookahead_pct,
                 duration,
                 stop_on_fail,
                 workers,
@@ -830,6 +870,9 @@ fn parse_explore_config(
     max_hold: usize,
     swarm: bool,
     fault_bits: u64,
+    lookahead_samples: usize,
+    lookahead_horizon: usize,
+    lookahead_percent: u8,
     max_duration_ms: Option<u64>,
     stop_on_fail: bool,
     workers: usize,
@@ -847,9 +890,13 @@ fn parse_explore_config(
         || max_cells == 0
         || checkpoint_interval == 0
         || max_hold == 0
+        || lookahead_horizon == 0
+        || lookahead_percent > 100
         || workers == 0
     {
-        eprintln!("runner error: explore numeric budgets and --workers must be positive");
+        eprintln!(
+            "runner error: explore numeric budgets must be positive and --lookahead-pct must be <= 100"
+        );
         return Err(exit_code::RUNNER_ERROR);
     }
     Ok(ExploreConfig {
@@ -864,6 +911,9 @@ fn parse_explore_config(
         max_hold_steps: max_hold,
         swarm,
         fault_bits,
+        lookahead_samples,
+        lookahead_horizon,
+        lookahead_percent,
         max_duration_ms,
         stop_on_fail,
         workers,
@@ -909,6 +959,9 @@ where
             no_swarm,
             fault_bits,
             no_snapshots: _,
+            lookahead,
+            lookahead_horizon,
+            lookahead_pct,
             duration,
             stop_on_fail,
             corpus,
@@ -927,6 +980,9 @@ where
                 max_hold,
                 !no_swarm,
                 fault_bits,
+                lookahead,
+                lookahead_horizon,
+                lookahead_pct,
                 duration,
                 stop_on_fail,
                 workers,
@@ -1170,6 +1226,7 @@ struct ArtifactBundle<'a, A> {
     assertions: &'a Assertions,
     episodes: &'a [Episode<A>],
     witnesses: Vec<WitnessSummary>,
+    guidance_witnesses: BTreeMap<String, (GuidanceWitness<A>, String)>,
     exploration: Option<ExplorationSummary>,
 }
 
@@ -1206,6 +1263,11 @@ where
     };
     let (action_counts, action_seed_counts) = summarize_actions(bundle.episodes);
     let properties = summarize_properties(bundle.assertions, bundle.episodes);
+    let guidance = summarize_guidance(
+        bundle.assertions,
+        bundle.episodes,
+        &bundle.guidance_witnesses,
+    );
     let events = summarize_events(bundle.assertions, bundle.episodes);
     let episodes = summarize_episodes(bundle.episodes);
     let correlations = compute_failure_correlations(&episodes);
@@ -1236,6 +1298,7 @@ where
         score_mean: bundle.score_mean,
         score_max: bundle.score_max,
         properties,
+        guidance: guidance.clone(),
         events,
         correlations: correlations.clone(),
         action_counts,
@@ -1256,6 +1319,7 @@ where
         timed_out,
         no_actions,
         &findings,
+        &guidance,
         &correlations,
         bundle.exploration.as_ref(),
     )
@@ -1303,6 +1367,7 @@ where
             assertions: &report.assertions,
             episodes: &report.episodes,
             witnesses,
+            guidance_witnesses: BTreeMap::new(),
             exploration: None,
         },
         check,
@@ -1366,6 +1431,29 @@ where
         });
     }
 
+    let mut saved_guidance_witnesses = BTreeMap::new();
+    for (name, gw) in report.guidance_witnesses {
+        let slug = sanitize_filename(&name);
+        let trace_rel = format!("traces/guidance-{slug}.json");
+        let saved = SavedTrace {
+            schema_version: SCHEMA_VERSION,
+            game_name: meta.game_name.clone(),
+            game_version: meta.game_version.clone(),
+            adapter_version: meta.adapter_version.clone(),
+            seed: gw.seed,
+            fault_mask: gw.fault_mask,
+            first_failing_step: None,
+            failed_assertions: Vec::new(),
+            final_hash: gw.state_hash,
+            actions: gw.actions.clone(),
+        };
+        if let Err(err) = write_json(&out_dir.join(&trace_rel), &saved) {
+            eprintln!("runner error: failed to write {trace_rel}: {err}");
+            return exit_code::RUNNER_ERROR;
+        }
+        saved_guidance_witnesses.insert(name, (gw, trace_rel));
+    }
+
     let mut frontier = Vec::with_capacity(report.cells.len());
     for (idx, cell) in report.cells.iter().enumerate() {
         let cell_id_hex = format!("{:016x}", cell.cell_id);
@@ -1412,6 +1500,7 @@ where
         total_steps: report.total_steps,
         replayed_steps: report.replayed_steps,
         snapshot_restores: report.snapshot_restores,
+        lookahead_probes: report.lookahead_probes,
         elapsed_ms: report.elapsed_ms,
         corpus_traces: report.corpus.traces_loaded,
         corpus_cells_seeded: report.corpus.cells_seeded,
@@ -1432,6 +1521,7 @@ where
             assertions: &report.assertions,
             episodes: &report.episodes,
             witnesses,
+            guidance_witnesses: saved_guidance_witnesses,
             exploration: Some(exploration),
         },
         check,
@@ -1667,6 +1757,77 @@ fn summarize_properties<A>(
         .collect()
 }
 
+fn summarize_guidance<A>(
+    assertions: &Assertions,
+    episodes: &[Episode<A>],
+    witnesses: &BTreeMap<String, (GuidanceWitness<A>, String)>,
+) -> Vec<GuidanceSummary> {
+    assertions
+        .guidance()
+        .iter()
+        .map(|(name, stats)| {
+            let runs_hit = episodes
+                .iter()
+                .filter(|ep| ep.guidance.contains_key(name))
+                .count();
+            let (best_seed, best_fault_mask, best_step, trace_file) = if let Some((gw, trace_rel)) =
+                witnesses.get(name)
+            {
+                (
+                    Some(gw.seed),
+                    gw.fault_mask,
+                    Some(gw.step),
+                    Some(trace_rel.clone()),
+                )
+            } else {
+                let best_ep = episodes
+                    .iter()
+                    .filter_map(|ep| ep.guidance.get(name).map(|g| (ep, g)))
+                    .fold(
+                        None,
+                        |acc: Option<(&Episode<A>, &play_probe_core::GuidanceStats)>, (ep, g)| {
+                            match acc {
+                                None => Some((ep, g)),
+                                Some((old_ep, old_g)) => {
+                                    if stats.direction.is_better(g.best, old_g.best)
+                                        || (!stats.direction.is_better(old_g.best, g.best)
+                                            && (ep.fault_mask != 0, g.best_step, ep.trace.seed)
+                                                < (
+                                                    old_ep.fault_mask != 0,
+                                                    old_g.best_step,
+                                                    old_ep.trace.seed,
+                                                ))
+                                    {
+                                        Some((ep, g))
+                                    } else {
+                                        Some((old_ep, old_g))
+                                    }
+                                }
+                            }
+                        },
+                    );
+                match best_ep {
+                    Some((ep, g)) => (Some(ep.trace.seed), ep.fault_mask, Some(g.best_step), None),
+                    None => (None, 0, Some(stats.best_step), None),
+                }
+            };
+            GuidanceSummary {
+                name: name.clone(),
+                direction: stats.direction,
+                best: stats.best,
+                target: stats.target,
+                margin: stats.margin_to_target(),
+                samples: stats.samples,
+                runs_hit,
+                best_seed,
+                best_fault_mask,
+                best_step,
+                trace_file,
+            }
+        })
+        .collect()
+}
+
 fn summarize_events<A>(assertions: &Assertions, episodes: &[Episode<A>]) -> Vec<EventSummary> {
     assertions
         .events()
@@ -1844,32 +2005,61 @@ pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureC
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_run_result(
     out_dir: &Path,
     episodes_run: u64,
     timed_out: usize,
     no_actions: usize,
     findings: &[FindingSummary],
+    guidance: &[GuidanceSummary],
     correlations: &[FailureCorrelation],
     exploration: Option<&ExplorationSummary>,
 ) -> i32 {
     if let Some(exp) = exploration {
-        println!(
-            "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {}ms)",
-            exp.waves_run,
-            exp.branches_run,
-            exp.cells_discovered,
-            exp.total_steps,
-            exp.replayed_steps,
-            exp.snapshot_restores,
-            exp.elapsed_ms
-        );
+        if exp.lookahead_probes > 0 {
+            println!(
+                "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {} lookahead probes, {}ms)",
+                exp.waves_run,
+                exp.branches_run,
+                exp.cells_discovered,
+                exp.total_steps,
+                exp.replayed_steps,
+                exp.snapshot_restores,
+                exp.lookahead_probes,
+                exp.elapsed_ms
+            );
+        } else {
+            println!(
+                "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {}ms)",
+                exp.waves_run,
+                exp.branches_run,
+                exp.cells_discovered,
+                exp.total_steps,
+                exp.replayed_steps,
+                exp.snapshot_restores,
+                exp.elapsed_ms
+            );
+        }
         if exp.corpus_traces > 0 {
             println!(
                 "CORPUS: loaded {} trace(s), seeded {} cell(s) ({} truncated)",
                 exp.corpus_traces, exp.corpus_cells_seeded, exp.corpus_truncated
             );
         }
+    }
+    if !guidance.is_empty() {
+        let items: Vec<String> = guidance
+            .iter()
+            .take(6)
+            .map(|g| match (g.target, g.margin) {
+                (Some(target), Some(margin)) => {
+                    format!("{}={:.2}/{:.2} ({:+.2})", g.name, g.best, target, margin)
+                }
+                _ => format!("{}={:.2}", g.name, g.best),
+            })
+            .collect();
+        println!("GUIDANCE: {}", items.join(", "));
     }
     if let Some(first) = findings.first() {
         let trace_path = out_dir.join(&first.trace_file);
@@ -2236,6 +2426,14 @@ where
             .map(|(k, v)| (k.as_str(), v.first_step))
             .collect();
         println!("  events: {evs:?}");
+    }
+    if !assertions.guidance().is_empty() {
+        let gvals: Vec<String> = assertions
+            .guidance()
+            .iter()
+            .map(|(k, v)| format!("{k}={:.2} (best {:.2}@{})", v.latest, v.best, v.best_step))
+            .collect();
+        println!("  guidance: {}", gvals.join(", "));
     }
     if !before_failures.is_empty() {
         println!("  failed_always: {}", before_failures.join(", "));

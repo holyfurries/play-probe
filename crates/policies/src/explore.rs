@@ -14,7 +14,8 @@ use std::time::Instant;
 
 use play_probe_core::swarm::{Mix, Schedule};
 use play_probe_core::{
-    Assertions, Environment, Episode, Outcome, Policy, PropertyKind, SeedRng, Snapshot, Trace,
+    Assertions, Environment, Episode, GuidanceDirection, GuidanceStats, Outcome, Policy,
+    PropertyKind, SeedRng, Snapshot, Trace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +78,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> usize {
+    1
+}
+
+fn default_lookahead_percent() -> u8 {
+    25
+}
+
 /// Bounded configuration for parallel archive-and-branch exploration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExploreConfig {
@@ -101,6 +110,15 @@ pub struct ExploreConfig {
     /// Bitset of deterministic fault-injection flags to sample across roots (`0` = fault-free only).
     #[serde(default)]
     pub fault_bits: u64,
+    /// Candidate actions probed per decision on guided lookahead branches (`0` = disabled).
+    #[serde(default)]
+    pub lookahead_samples: usize,
+    /// Steps held per candidate action during a lookahead probe (`>= 1`).
+    #[serde(default = "default_one")]
+    pub lookahead_horizon: usize,
+    /// Percentage of wave branches (`0..=100`) assigned to guided lookahead when `lookahead_samples > 0`.
+    #[serde(default = "default_lookahead_percent")]
+    pub lookahead_percent: u8,
     /// Optional wall-clock budget in milliseconds checked cleanly between waves.
     /// Waves remain deterministic and reproducible by re-running with `--branches`.
     #[serde(default)]
@@ -126,6 +144,9 @@ impl Default for ExploreConfig {
             max_hold_steps: 8,
             swarm: true,
             fault_bits: 0,
+            lookahead_samples: 0,
+            lookahead_horizon: 1,
+            lookahead_percent: 25,
             max_duration_ms: None,
             stop_on_fail: false,
             workers: 1,
@@ -149,6 +170,14 @@ impl ExploreConfig {
             "checkpoint_interval must be positive"
         );
         assert!(self.max_hold_steps > 0, "max_hold_steps must be positive");
+        assert!(
+            self.lookahead_horizon > 0,
+            "lookahead_horizon must be positive"
+        );
+        assert!(
+            self.lookahead_percent <= 100,
+            "lookahead_percent must be <= 100"
+        );
         assert!(self.workers > 0, "workers must be positive");
     }
 }
@@ -192,6 +221,8 @@ pub struct ArchiveCell<A> {
     pub first_hits: BTreeMap<String, usize>,
     #[serde(default)]
     pub events: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub guidance: BTreeMap<String, GuidanceStats>,
     pub actions: Vec<A>,
     pub visits: u64,
     pub selections: u64,
@@ -203,6 +234,23 @@ pub struct ArchiveCell<A> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MilestoneWitness<A> {
     pub marker: String,
+    pub seed: u64,
+    #[serde(default)]
+    pub fault_mask: u64,
+    pub step: usize,
+    pub score: f64,
+    pub state_hash: u64,
+    pub actions: Vec<A>,
+}
+
+/// Replayable action prefix achieving the best observed value on a numeric/boolean guidance signal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuidanceWitness<A> {
+    pub name: String,
+    pub direction: GuidanceDirection,
+    pub best: f64,
+    #[serde(default)]
+    pub target: Option<f64>,
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
@@ -240,6 +288,8 @@ pub struct ExploreReport<A> {
     #[serde(default)]
     pub snapshot_restores: u64,
     #[serde(default)]
+    pub lookahead_probes: u64,
+    #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
     pub corpus: CorpusStats,
@@ -247,6 +297,8 @@ pub struct ExploreReport<A> {
     pub episodes: Vec<Episode<A>>,
     pub cells: Vec<ArchiveCell<A>>,
     pub milestone_witnesses: BTreeMap<String, MilestoneWitness<A>>,
+    #[serde(default)]
+    pub guidance_witnesses: BTreeMap<String, GuidanceWitness<A>>,
     pub failing_traces: Vec<Trace<A>>,
     pub score_min: f64,
     pub score_max: f64,
@@ -315,9 +367,12 @@ struct BranchTask<A, S> {
     prefix_hash: u64,
     prefix_first_hits: BTreeMap<String, usize>,
     prefix_events: BTreeMap<String, usize>,
+    prefix_guidance: BTreeMap<String, GuidanceStats>,
     prefix_snapshot: Option<S>,
     hold_steps_max: usize,
     swarm_mask: u64,
+    use_lookahead: bool,
+    target_guidance: Option<String>,
 }
 
 struct CandidateCell<A, S> {
@@ -330,6 +385,7 @@ struct CandidateCell<A, S> {
     reached: Vec<String>,
     first_hits: BTreeMap<String, usize>,
     events: BTreeMap<String, usize>,
+    guidance: BTreeMap<String, GuidanceStats>,
     actions: Vec<A>,
     snapshot: Option<S>,
 }
@@ -340,8 +396,10 @@ struct BranchResult<A, S> {
     assertions: Assertions,
     candidates: Vec<CandidateCell<A, S>>,
     witnesses: Vec<MilestoneWitness<A>>,
+    guidance_witnesses: Vec<GuidanceWitness<A>>,
     new_steps: u64,
     replayed_steps: u64,
+    lookahead_probes: u64,
     used_snapshot: bool,
 }
 
@@ -614,16 +672,19 @@ where
     let mut archive: BTreeMap<CellKey, ArchiveCell<E::Action>> = BTreeMap::new();
     let mut snapshots: BTreeMap<CellKey, R::Snap> = BTreeMap::new();
     let mut milestone_witnesses: BTreeMap<String, MilestoneWitness<E::Action>> = BTreeMap::new();
+    let mut guidance_witnesses: BTreeMap<String, GuidanceWitness<E::Action>> = BTreeMap::new();
     let mut merged_assertions = Assertions::default();
     let mut episodes = Vec::with_capacity(config.branches.min(1024));
     let mut failing_traces = Vec::new();
     let mut total_steps = 0_u64;
     let mut replayed_steps = 0_u64;
     let mut snapshot_restores = 0_u64;
+    let mut lookahead_probes = 0_u64;
     let mut score_min = f64::INFINITY;
     let mut score_max = f64::NEG_INFINITY;
     let mut score_sum = 0.0_f64;
     let mut fresh_counter = 0_u64;
+    let mut lookahead_counter = 0_usize;
     let mut completed_branches = 0_usize;
     let mut waves_run = 0_usize;
 
@@ -637,6 +698,7 @@ where
         &mut archive,
         &mut snapshots,
         &mut milestone_witnesses,
+        &mut guidance_witnesses,
         &mut merged_assertions,
         &mut episodes,
         &mut failing_traces,
@@ -662,6 +724,7 @@ where
 
         let wave_count = config.wave_size.min(config.branches - completed_branches);
         let mut tasks = Vec::with_capacity(wave_count);
+        let active_guidance = active_guidance_targets(&merged_assertions);
 
         for slot in 0..wave_count {
             let branch_index = completed_branches + slot;
@@ -671,7 +734,21 @@ where
                 ^ 0x517c_c1b7_2722_0a95;
             let mut plan_rng = SeedRng::new(plan_seed);
             let hold_steps_max = hold_portfolio[plan_rng.next_usize(hold_portfolio.len())];
-            let swarm_mask = if !config.swarm || branch_index.is_multiple_of(4) {
+            let pct = usize::from(config.lookahead_percent);
+            let use_lookahead = config.lookahead_samples > 0
+                && (((branch_index + 1) * pct) / 100 > (branch_index * pct) / 100);
+            let target_guidance = if use_lookahead {
+                let slot_idx = lookahead_counter;
+                lookahead_counter += 1;
+                if !active_guidance.is_empty() {
+                    Some(active_guidance[slot_idx % active_guidance.len()].clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let swarm_mask = if !config.swarm || branch_index.is_multiple_of(4) || use_lookahead {
                 u64::MAX
             } else {
                 Schedule {
@@ -684,7 +761,12 @@ where
             let parent_key = if branch_index.is_multiple_of(4) {
                 None
             } else {
-                select_parent_key(&archive, config.max_steps_per_episode, &mut plan_rng)
+                select_parent_key(
+                    &archive,
+                    config.max_steps_per_episode,
+                    target_guidance.as_deref(),
+                    &mut plan_rng,
+                )
             };
 
             let task = match parent_key {
@@ -700,9 +782,12 @@ where
                         prefix_hash: cell.state_hash,
                         prefix_first_hits: cell.first_hits.clone(),
                         prefix_events: cell.events.clone(),
+                        prefix_guidance: cell.guidance.clone(),
                         prefix_snapshot: snapshots.get(&key).cloned(),
                         hold_steps_max,
                         swarm_mask,
+                        use_lookahead,
+                        target_guidance,
                     }
                 }
                 None => {
@@ -720,9 +805,12 @@ where
                         prefix_hash: 0,
                         prefix_first_hits: BTreeMap::new(),
                         prefix_events: BTreeMap::new(),
+                        prefix_guidance: BTreeMap::new(),
                         prefix_snapshot: None,
                         hold_steps_max,
                         swarm_mask,
+                        use_lookahead,
+                        target_guidance,
                     }
                 }
             };
@@ -742,6 +830,7 @@ where
         for result in results {
             total_steps += result.new_steps;
             replayed_steps += result.replayed_steps;
+            lookahead_probes += result.lookahead_probes;
             if result.used_snapshot {
                 snapshot_restores += 1;
             }
@@ -763,6 +852,9 @@ where
 
             for witness in result.witnesses {
                 merge_witness(&mut milestone_witnesses, witness);
+            }
+            for gw in result.guidance_witnesses {
+                merge_guidance_witness(&mut guidance_witnesses, gw);
             }
 
             let mut branch_discovered = false;
@@ -808,12 +900,14 @@ where
         total_steps,
         replayed_steps,
         snapshot_restores,
+        lookahead_probes,
         elapsed_ms: started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         corpus: corpus_stats,
         assertions: merged_assertions,
         episodes,
         cells,
         milestone_witnesses,
+        guidance_witnesses,
         failing_traces,
         score_min: if score_min.is_finite() {
             score_min
@@ -840,6 +934,7 @@ fn ingest_corpus<E, R, S, F>(
     archive: &mut BTreeMap<CellKey, ArchiveCell<E::Action>>,
     snapshots: &mut BTreeMap<CellKey, R::Snap>,
     milestone_witnesses: &mut BTreeMap<String, MilestoneWitness<E::Action>>,
+    guidance_witnesses: &mut BTreeMap<String, GuidanceWitness<E::Action>>,
     merged_assertions: &mut Assertions,
     episodes: &mut Vec<Episode<E::Action>>,
     failing_traces: &mut Vec<Trace<E::Action>>,
@@ -862,6 +957,7 @@ where
     let mut cached_env: Option<E> = None;
     let mut legal = Vec::new();
     let mut witnesses = Vec::new();
+    let mut trace_guidance_witnesses = Vec::new();
 
     for trace in corpus {
         let mut env = match (reuse_via_reset, cached_env.take()) {
@@ -874,6 +970,8 @@ where
         let mut assertions = Assertions::default();
         let mut actions = Vec::with_capacity(trace.actions.len().min(config.max_steps_per_episode));
         witnesses.clear();
+        trace_guidance_witnesses.clear();
+        let mut prev_guidance_best = BTreeMap::new();
 
         assertions.at_step(0);
         check(&env, &mut assertions);
@@ -885,6 +983,16 @@ where
             &actions,
             &assertions,
             &mut witnesses,
+        );
+        record_guidance_improvements(
+            &env,
+            trace.seed,
+            trace.fault_mask,
+            0,
+            &actions,
+            &assertions,
+            &mut prev_guidance_best,
+            &mut trace_guidance_witnesses,
         );
 
         let mut prev_reached = assertions.first_hits().len();
@@ -923,11 +1031,23 @@ where
                 );
                 prev_reached = assertions.first_hits().len();
             }
+            let guidance_improved_now = record_guidance_improvements(
+                &env,
+                trace.seed,
+                trace.fault_mask,
+                step,
+                &actions,
+                &assertions,
+                &mut prev_guidance_best,
+                &mut trace_guidance_witnesses,
+            );
 
             if !env.is_terminal()
                 && !has_always_failure(&assertions)
                 && step < config.max_steps_per_episode
-                && (milestone_hit_now || step.is_multiple_of(config.checkpoint_interval))
+                && (milestone_hit_now
+                    || guidance_improved_now
+                    || step.is_multiple_of(config.checkpoint_interval))
             {
                 let cand = build_candidate(
                     &env,
@@ -972,6 +1092,9 @@ where
 
         for witness in witnesses.drain(..) {
             merge_witness(milestone_witnesses, witness);
+        }
+        for gw in trace_guidance_witnesses.drain(..) {
+            merge_guidance_witness(guidance_witnesses, gw);
         }
 
         if has_always_failure(&assertions) {
@@ -1110,8 +1233,11 @@ where
     let mut filtered = Vec::new();
     let mut candidates = Vec::new();
     let mut witnesses = Vec::new();
+    let mut guidance_witnesses = Vec::new();
+    let mut prev_guidance_best = BTreeMap::new();
 
-    let (mut env, replayed_steps, used_snapshot) = if let Some(ref snap) = task.prefix_snapshot {
+    let (mut env, mut replayed_steps, used_snapshot) = if let Some(ref snap) = task.prefix_snapshot
+    {
         let mut env = match cached_env.take() {
             Some((s, fm, env)) if s == task.seed && fm == task.fault_mask => env,
             Some((_, _, mut env)) if reuse_via_reset => {
@@ -1133,7 +1259,11 @@ where
             }
         }
         actions.extend_from_slice(&task.prefix_actions);
-        assertions.restore_prefix_history(&task.prefix_first_hits, &task.prefix_events);
+        assertions.restore_prefix_history(
+            &task.prefix_first_hits,
+            &task.prefix_events,
+            &task.prefix_guidance,
+        );
         assertions.at_step(actions.len());
         (env, 0_u64, true)
     } else {
@@ -1156,6 +1286,16 @@ where
                 &actions,
                 &assertions,
                 &mut witnesses,
+            );
+            record_guidance_improvements(
+                &env,
+                task.seed,
+                task.fault_mask,
+                0,
+                &actions,
+                &assertions,
+                &mut prev_guidance_best,
+                &mut guidance_witnesses,
             );
         }
 
@@ -1195,6 +1335,12 @@ where
         (env, replayed, false)
     };
 
+    if !task.prefix_actions.is_empty() {
+        for (name, stats) in assertions.guidance() {
+            prev_guidance_best.insert(name.clone(), stats.best);
+        }
+    }
+
     let mut branch_rng = SeedRng::new(
         task.seed
             ^ task.fault_mask.wrapping_mul(0xd134_2543_de82_ef95)
@@ -1209,9 +1355,11 @@ where
     let branch_step_limit = actions.len() + suffix_budget;
     let mut prev_reached_count = assertions.first_hits().len();
     let mut new_steps = 0_u64;
+    let mut lookahead_probes = 0_u64;
     let mut last_archived_step = None;
+    let mut held_lookahead: Option<(E::Action, usize)> = None;
 
-    for _ in 0..suffix_budget {
+    for step_offset in 0..suffix_budget {
         if env.is_terminal() {
             break;
         }
@@ -1221,10 +1369,8 @@ where
             break;
         }
 
-        let chosen = if task.swarm_mask == u64::MAX {
-            let idx = policy.select_action(&env, &legal, &mut branch_rng);
-            debug_assert!(idx < legal.len(), "policy returned out-of-bounds action");
-            legal[idx].clone()
+        let menu: &[E::Action] = if task.swarm_mask == u64::MAX {
+            &legal
         } else {
             filtered.clear();
             for action in &legal {
@@ -1232,11 +1378,51 @@ where
                     filtered.push(action.clone());
                 }
             }
-            let menu = if filtered.is_empty() {
+            if filtered.is_empty() {
                 &legal
             } else {
                 &filtered
-            };
+            }
+        };
+
+        let chosen = if task.use_lookahead && config.lookahead_samples > 0 {
+            if let Some((act, rem)) = held_lookahead.take()
+                && rem > 0
+                && menu.contains(&act)
+            {
+                if rem > 1 {
+                    held_lookahead = Some((act.clone(), rem - 1));
+                }
+                act
+            } else {
+                let rollout_steps = config
+                    .lookahead_horizon
+                    .min(suffix_budget.saturating_sub(step_offset))
+                    .max(1);
+                let (selected, probes, extra_replays) = choose_lookahead_action(
+                    &mut env,
+                    menu,
+                    &actions,
+                    &assertions,
+                    task.target_guidance.as_deref(),
+                    config.lookahead_samples,
+                    rollout_steps,
+                    task.seed,
+                    task.fault_mask,
+                    reuse_via_reset,
+                    rewind,
+                    start,
+                    check,
+                    &mut branch_rng,
+                );
+                lookahead_probes += probes;
+                replayed_steps += extra_replays;
+                if rollout_steps > 1 {
+                    held_lookahead = Some((selected.clone(), rollout_steps - 1));
+                }
+                selected
+            }
+        } else {
             let idx = policy.select_action(&env, menu, &mut branch_rng);
             debug_assert!(idx < menu.len(), "policy returned out-of-bounds action");
             menu[idx].clone()
@@ -1263,11 +1449,27 @@ where
             );
             prev_reached_count = assertions.first_hits().len();
         }
+        let guidance_improved_now = record_guidance_improvements(
+            &env,
+            task.seed,
+            task.fault_mask,
+            step,
+            &actions,
+            &assertions,
+            &mut prev_guidance_best,
+            &mut guidance_witnesses,
+        );
+
+        if has_always_failure(&assertions) {
+            held_lookahead = None;
+        }
 
         if !env.is_terminal()
             && !has_always_failure(&assertions)
             && step < config.max_steps_per_episode
-            && (milestone_hit_now || step.is_multiple_of(config.checkpoint_interval))
+            && (milestone_hit_now
+                || guidance_improved_now
+                || step.is_multiple_of(config.checkpoint_interval))
         {
             candidates.push(build_candidate(
                 &env,
@@ -1315,10 +1517,180 @@ where
         assertions,
         candidates,
         witnesses,
+        guidance_witnesses,
         new_steps,
         replayed_steps,
+        lookahead_probes,
         used_snapshot,
     })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProbeRank {
+    always_failed: bool,
+    new_milestones: usize,
+    not_loss: bool,
+    target_appeared: bool,
+    primary_best_delta: f64,
+    primary_latest_delta: f64,
+    score_delta: f64,
+}
+
+impl ProbeRank {
+    fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        self.always_failed
+            .cmp(&other.always_failed)
+            .then_with(|| self.new_milestones.cmp(&other.new_milestones))
+            .then_with(|| self.not_loss.cmp(&other.not_loss))
+            .then_with(|| self.target_appeared.cmp(&other.target_appeared))
+            .then_with(|| self.primary_best_delta.total_cmp(&other.primary_best_delta))
+            .then_with(|| {
+                self.primary_latest_delta
+                    .total_cmp(&other.primary_latest_delta)
+            })
+            .then_with(|| self.score_delta.total_cmp(&other.score_delta))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_lookahead_action<E, R, S, F>(
+    env: &mut E,
+    menu: &[E::Action],
+    committed_actions: &[E::Action],
+    assertions: &Assertions,
+    target_guidance: Option<&str>,
+    lookahead_samples: usize,
+    rollout_steps: usize,
+    seed: u64,
+    fault_mask: u64,
+    reuse_via_reset: bool,
+    rewind: &R,
+    start: &S,
+    check: &F,
+    rng: &mut SeedRng,
+) -> (E::Action, u64, u64)
+where
+    E: Environment,
+    E::Action: PartialEq,
+    R: RewindOps<E>,
+    S: Fn(u64, u64) -> E,
+    F: Fn(&E, &mut Assertions),
+{
+    debug_assert!(!menu.is_empty());
+    if menu.len() == 1 {
+        return (menu[0].clone(), 0, 0);
+    }
+
+    let mut indices: Vec<usize> = (0..menu.len()).collect();
+    let sample_count = lookahead_samples.min(indices.len()).max(1);
+    for i in 0..sample_count {
+        let j = i + rng.next_usize(indices.len() - i);
+        indices.swap(i, j);
+    }
+    if sample_count <= 1 {
+        return (menu[indices[0]].clone(), 0, 0);
+    }
+
+    let checkpoint = rewind.capture(env);
+    let base_score = env.score();
+    let base_guidance = target_guidance.and_then(|name| assertions.guidance().get(name));
+    let mut best_action_idx = indices[0];
+    let mut best_rank: Option<ProbeRank> = None;
+    let mut probes = 0_u64;
+    let mut extra_replays = 0_u64;
+    let mut probe_legal = Vec::new();
+
+    for &cand_idx in &indices[..sample_count] {
+        let action = &menu[cand_idx];
+        let mut probe_assertions = Assertions::default();
+        let mut steps_taken = 0_usize;
+        let mut hit_always_failure = false;
+
+        for h in 0..rollout_steps {
+            if h > 0 {
+                if env.is_terminal() {
+                    break;
+                }
+                probe_legal.clear();
+                env.legal_actions(&mut probe_legal);
+                if !probe_legal.contains(action) {
+                    break;
+                }
+            }
+            env.step(action);
+            steps_taken += 1;
+            probe_assertions.at_step(committed_actions.len() + steps_taken);
+            check(env, &mut probe_assertions);
+            if has_always_failure(&probe_assertions) {
+                hit_always_failure = true;
+                break;
+            }
+        }
+        probes += steps_taken as u64;
+
+        let new_milestones = probe_assertions
+            .first_hits()
+            .keys()
+            .filter(|k| !assertions.first_hits().contains_key(*k))
+            .count();
+        let not_loss = !(env.is_terminal() && env.outcome() == Outcome::Loss);
+        let (target_appeared, primary_best_delta, primary_latest_delta) =
+            if let Some(name) = target_guidance {
+                match (base_guidance, probe_assertions.guidance().get(name)) {
+                    (Some(base), Some(probe)) => (
+                        false,
+                        probe.direction.improvement(base.latest, probe.best),
+                        probe.direction.improvement(base.latest, probe.latest),
+                    ),
+                    (None, Some(probe)) => {
+                        let signed = |v: f64| match probe.direction {
+                            GuidanceDirection::Maximize => v,
+                            GuidanceDirection::Minimize => -v,
+                        };
+                        (true, signed(probe.best), signed(probe.latest))
+                    }
+                    _ => (false, 0.0, 0.0),
+                }
+            } else {
+                (false, 0.0, 0.0)
+            };
+        let end_score = env.score();
+        let score_delta = if end_score.is_finite() && base_score.is_finite() {
+            end_score - base_score
+        } else {
+            0.0
+        };
+
+        let rank = ProbeRank {
+            always_failed: hit_always_failure,
+            new_milestones,
+            not_loss,
+            target_appeared,
+            primary_best_delta,
+            primary_latest_delta,
+            score_delta,
+        };
+        if best_rank.is_none_or(|cur| rank.cmp_total(&cur) == std::cmp::Ordering::Greater) {
+            best_rank = Some(rank);
+            best_action_idx = cand_idx;
+        }
+
+        if let Some(ref snap) = checkpoint {
+            rewind.restore(env, snap);
+        } else {
+            if reuse_via_reset {
+                env.reset(seed, fault_mask);
+            } else {
+                *env = start(seed, fault_mask);
+            }
+            for act in committed_actions {
+                env.step(act);
+            }
+            extra_replays += committed_actions.len() as u64;
+        }
+    }
+
+    (menu[best_action_idx].clone(), probes, extra_replays)
 }
 
 fn sample_fault_mask(fault_bits: u64, fresh_counter: u64, plan_seed: u64) -> u64 {
@@ -1392,17 +1764,96 @@ fn cell_rarity<A>(
     (unique, rarest.max(1))
 }
 
+fn active_guidance_targets(assertions: &Assertions) -> Vec<String> {
+    let mut active = Vec::new();
+    for name in assertions.guidance().keys() {
+        let keep = match assertions.properties().get(name) {
+            Some(prop) if prop.kind == PropertyKind::Sometimes => prop.passed_count == 0,
+            Some(prop) if prop.kind == PropertyKind::Always => prop.failed_count == 0,
+            _ => true,
+        };
+        if keep {
+            active.push(name.clone());
+        }
+    }
+    if active.is_empty() {
+        active.extend(assertions.guidance().keys().cloned());
+    }
+    active
+}
+
+fn guidance_champions<A>(
+    archive: &BTreeMap<CellKey, ArchiveCell<A>>,
+) -> (BTreeMap<CellKey, usize>, BTreeMap<String, CellKey>) {
+    let mut best_by_signal: BTreeMap<String, (CellKey, GuidanceDirection, f64, usize, f64, u64)> =
+        BTreeMap::new();
+    for (&key, cell) in archive {
+        for (name, stats) in &cell.guidance {
+            if !stats.latest.is_finite() {
+                continue;
+            }
+            let replace = match best_by_signal.get(name) {
+                None => true,
+                Some((_, dir, cur_val, cur_step, cur_score, cur_id)) => {
+                    if dir.is_better(stats.latest, *cur_val) {
+                        true
+                    } else if dir.is_better(*cur_val, stats.latest) {
+                        false
+                    } else {
+                        match cell.step.cmp(cur_step) {
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Greater => false,
+                            std::cmp::Ordering::Equal => match cell.score.total_cmp(cur_score) {
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Equal => cell.cell_id < *cur_id,
+                            },
+                        }
+                    }
+                }
+            };
+            if replace {
+                best_by_signal.insert(
+                    name.clone(),
+                    (
+                        key,
+                        stats.direction,
+                        stats.latest,
+                        cell.step,
+                        cell.score,
+                        cell.cell_id,
+                    ),
+                );
+            }
+        }
+    }
+    let mut counts = BTreeMap::new();
+    let mut by_signal = BTreeMap::new();
+    for (name, (key, _, _, _, _, _)) in best_by_signal {
+        *counts.entry(key).or_insert(0) += 1;
+        by_signal.insert(name, key);
+    }
+    (counts, by_signal)
+}
+
 fn select_parent_key<A>(
     archive: &BTreeMap<CellKey, ArchiveCell<A>>,
     max_steps_per_episode: usize,
+    target_guidance: Option<&str>,
     rng: &mut SeedRng,
 ) -> Option<CellKey> {
     let freqs = marker_frequencies(archive);
+    let (champ_counts, champ_by_signal) = guidance_champions(archive);
+    let target_champ_key = target_guidance.and_then(|name| champ_by_signal.get(name).copied());
     let archive_len = archive.len().max(1);
     let total_weight: u64 = archive
-        .values()
-        .filter(|cell| cell.step < max_steps_per_episode)
-        .map(|cell| cell_weight(cell, &freqs, archive_len))
+        .iter()
+        .filter(|(_, cell)| cell.step < max_steps_per_episode)
+        .map(|(key, cell)| {
+            let champ_count = champ_counts.get(key).copied().unwrap_or(0);
+            let is_target_champ = target_champ_key == Some(*key);
+            cell_weight(cell, &freqs, archive_len, champ_count, is_target_champ)
+        })
         .sum();
     if total_weight == 0 {
         return None;
@@ -1412,7 +1863,9 @@ fn select_parent_key<A>(
         if cell.step >= max_steps_per_episode {
             continue;
         }
-        let weight = cell_weight(cell, &freqs, archive_len);
+        let champ_count = champ_counts.get(key).copied().unwrap_or(0);
+        let is_target_champ = target_champ_key == Some(*key);
+        let weight = cell_weight(cell, &freqs, archive_len, champ_count, is_target_champ);
         if pick < weight {
             return Some(*key);
         }
@@ -1425,6 +1878,8 @@ fn cell_weight<A>(
     cell: &ArchiveCell<A>,
     freqs: &BTreeMap<String, usize>,
     archive_len: usize,
+    champ_count: usize,
+    is_target_champ: bool,
 ) -> u64 {
     let denom = (cell.selections + 1).saturating_mul(cell.selections + 1);
     let base = (1_000_000_u64 / denom).max(1);
@@ -1435,8 +1890,12 @@ fn cell_weight<A>(
     } else {
         ((archive_len as u64) / (rarest_freq as u64).max(1)).clamp(1, 16)
     };
+    let champion_bonus = 1_u64 + 4_u64 * (champ_count as u64).min(4);
+    let target_bonus = if is_target_champ { 4_u64 } else { 1_u64 };
     base.saturating_mul(milestone_bonus)
         .saturating_mul(rarity_bonus)
+        .saturating_mul(champion_bonus)
+        .saturating_mul(target_bonus)
 }
 
 fn build_candidate<E: Environment, R: RewindOps<E>>(
@@ -1471,8 +1930,79 @@ fn build_candidate<E: Environment, R: RewindOps<E>>(
         reached,
         first_hits: assertions.first_hits().clone(),
         events,
+        guidance: assertions.guidance().clone(),
         actions: actions.to_vec(),
         snapshot: rewind.capture(env),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_guidance_improvements<E: Environment>(
+    env: &E,
+    seed: u64,
+    fault_mask: u64,
+    step: usize,
+    actions: &[E::Action],
+    assertions: &Assertions,
+    prev_best: &mut BTreeMap<String, f64>,
+    out: &mut Vec<GuidanceWitness<E::Action>>,
+) -> bool {
+    let mut improved_any = false;
+    for (name, stats) in assertions.guidance() {
+        let improved = match prev_best.get(name) {
+            None => true,
+            Some(&old) => stats.direction.is_better(stats.best, old),
+        };
+        if improved {
+            prev_best.insert(name.clone(), stats.best);
+            improved_any = true;
+            if stats.best_step == step {
+                out.push(GuidanceWitness {
+                    name: name.clone(),
+                    direction: stats.direction,
+                    best: stats.best,
+                    target: stats.target,
+                    seed,
+                    fault_mask,
+                    step,
+                    score: env.score(),
+                    state_hash: env.state_hash(),
+                    actions: actions.to_vec(),
+                });
+            }
+        }
+    }
+    improved_any
+}
+
+fn merge_guidance_witness<A>(
+    witnesses: &mut BTreeMap<String, GuidanceWitness<A>>,
+    candidate: GuidanceWitness<A>,
+) {
+    let replace = match witnesses.get(&candidate.name) {
+        None => true,
+        Some(existing) => {
+            if candidate.direction.is_better(candidate.best, existing.best) {
+                true
+            } else if existing.direction.is_better(existing.best, candidate.best) {
+                false
+            } else {
+                (
+                    candidate.fault_mask != 0,
+                    candidate.step,
+                    candidate.seed,
+                    candidate.state_hash,
+                ) < (
+                    existing.fault_mask != 0,
+                    existing.step,
+                    existing.seed,
+                    existing.state_hash,
+                )
+            }
+        }
+    };
+    if replace {
+        witnesses.insert(candidate.name.clone(), candidate);
     }
 }
 
@@ -1530,9 +2060,14 @@ fn merge_candidate<A, S>(
     cand: CandidateCell<A, S>,
 ) -> bool {
     debug_assert_eq!(cand.actions.len(), cand.step);
-    if let Some(existing) = archive.get_mut(&cand.key) {
+    if archive.contains_key(&cand.key) {
+        let should_replace = {
+            let existing = &archive[&cand.key];
+            is_better_witness(&cand, existing) || improves_archive_guidance_peak(&cand, archive)
+        };
+        let existing = archive.get_mut(&cand.key).expect("checked above");
         existing.visits += 1;
-        if is_better_witness(&cand, existing) {
+        if should_replace {
             existing.seed = cand.seed;
             existing.fault_mask = cand.fault_mask;
             existing.step = cand.step;
@@ -1541,6 +2076,7 @@ fn merge_candidate<A, S>(
             existing.reached = cand.reached;
             existing.first_hits = cand.first_hits;
             existing.events = cand.events;
+            existing.guidance = cand.guidance;
             existing.actions = cand.actions;
             if let Some(snap) = cand.snapshot {
                 snapshots.insert(cand.key, snap);
@@ -1568,6 +2104,7 @@ fn merge_candidate<A, S>(
             reached: cand.reached,
             first_hits: cand.first_hits,
             events: cand.events,
+            guidance: cand.guidance,
             actions: cand.actions,
             visits: 1,
             selections: 0,
@@ -1576,6 +2113,46 @@ fn merge_candidate<A, S>(
         },
     );
     true
+}
+
+fn improves_archive_guidance_peak<A, S>(
+    cand: &CandidateCell<A, S>,
+    archive: &BTreeMap<CellKey, ArchiveCell<A>>,
+) -> bool {
+    if cand.guidance.is_empty() {
+        return false;
+    }
+    let existing = &archive[&cand.key];
+    // Never overwrite a cell that is currently a unique guidance champion on another signal
+    // where the candidate would regress.
+    let (_, by_signal) = guidance_champions(archive);
+    for (sig, &champ_key) in &by_signal {
+        if champ_key == cand.key
+            && let Some(ex_stats) = existing.guidance.get(sig)
+        {
+            let keeps_peak = cand
+                .guidance
+                .get(sig)
+                .is_some_and(|cs| !ex_stats.direction.is_better(ex_stats.latest, cs.latest));
+            if !keeps_peak {
+                return false;
+            }
+        }
+    }
+    for (name, stats) in &cand.guidance {
+        if !stats.latest.is_finite() {
+            continue;
+        }
+        let beats_all = archive.values().all(|cell| {
+            cell.guidance
+                .get(name)
+                .is_none_or(|other| stats.direction.is_better(stats.latest, other.latest))
+        });
+        if beats_all {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_better_witness<A, S>(cand: &CandidateCell<A, S>, existing: &ArchiveCell<A>) -> bool {
@@ -1598,15 +2175,22 @@ fn prune_archive<A, S>(
         return;
     }
     let mut freqs = marker_frequencies(archive);
+    let (mut champ_counts, _) = guidance_champions(archive);
     while archive.len() > max_cells {
         let archive_len = archive.len();
         let victim = archive
             .iter()
-            .min_by(|(_, a), (_, b)| {
+            .min_by(|(ka, a), (kb, b)| {
                 let (a_unique, a_rarest) = cell_rarity(a, &freqs, archive_len);
                 let (b_unique, b_rarest) = cell_rarity(b, &freqs, archive_len);
-                a_unique
-                    .cmp(&b_unique)
+                let a_champ = champ_counts.get(ka).copied().unwrap_or(0);
+                let b_champ = champ_counts.get(kb).copied().unwrap_or(0);
+                let a_protected = a_unique > 0 || a_champ > 0;
+                let b_protected = b_unique > 0 || b_champ > 0;
+                a_protected
+                    .cmp(&b_protected)
+                    .then_with(|| a_unique.cmp(&b_unique))
+                    .then_with(|| a_champ.cmp(&b_champ))
                     .then_with(|| a.reached.len().cmp(&b.reached.len()))
                     .then_with(|| b_rarest.cmp(&a_rarest))
                     .then_with(|| a.score.total_cmp(&b.score))
@@ -1616,6 +2200,7 @@ fn prune_archive<A, S>(
             })
             .map(|(k, _)| *k);
         if let Some(key) = victim {
+            let was_champ = champ_counts.remove(&key).unwrap_or(0) > 0;
             if let Some(removed) = archive.remove(&key) {
                 for marker in &removed.reached {
                     if let Some(count) = freqs.get_mut(marker) {
@@ -1624,6 +2209,9 @@ fn prune_archive<A, S>(
                 }
             }
             snapshots.remove(&key);
+            if was_champ {
+                champ_counts = guidance_champions(archive).0;
+            }
         } else {
             break;
         }
@@ -1679,6 +2267,7 @@ mod tests {
             reached: reached_vec,
             first_hits: BTreeMap::new(),
             events: BTreeMap::new(),
+            guidance: BTreeMap::new(),
             actions: vec![0; 10],
             visits: 1,
             selections: 0,
@@ -1705,8 +2294,8 @@ mod tests {
         let common_cell = archive.values().find(|c| c.reached[0] == "common").unwrap();
         let rare_ref = &archive[&rare_key];
         assert!(
-            cell_weight(rare_ref, &freqs, archive.len())
-                > cell_weight(common_cell, &freqs, archive.len()) * 4
+            cell_weight(rare_ref, &freqs, archive.len(), 0, false)
+                > cell_weight(common_cell, &freqs, archive.len(), 0, false) * 4
         );
 
         prune_archive(&mut archive, &mut snapshots, 3);
@@ -1715,6 +2304,64 @@ mod tests {
         assert!(
             archive.contains_key(&rare_key),
             "sole witness of rare milestone must survive eviction"
+        );
+    }
+
+    #[test]
+    fn prune_archive_protects_guidance_champions_even_with_low_score() {
+        let mut archive = BTreeMap::new();
+        let mut snapshots = BTreeMap::new();
+        for id in 0..8 {
+            let (k, mut c) = dummy_cell(id, 200.0 + id as f64, &["common"]);
+            c.guidance.insert(
+                "heavy_bullets".to_owned(),
+                GuidanceStats {
+                    direction: GuidanceDirection::Maximize,
+                    best: 10.0,
+                    best_step: 10,
+                    latest: 10.0,
+                    target: Some(60.0),
+                    samples: 1,
+                },
+            );
+            archive.insert(k, c);
+            snapshots.insert(k, id);
+        }
+        let (champ_key, mut champ_cell) = dummy_cell(77, -50.0, &["common"]);
+        champ_cell.guidance.insert(
+            "heavy_bullets".to_owned(),
+            GuidanceStats {
+                direction: GuidanceDirection::Maximize,
+                best: 58.0,
+                best_step: 10,
+                latest: 58.0,
+                target: Some(60.0),
+                samples: 1,
+            },
+        );
+        archive.insert(champ_key, champ_cell);
+        snapshots.insert(champ_key, 77);
+
+        let (counts, by_signal) = guidance_champions(&archive);
+        assert_eq!(by_signal.get("heavy_bullets"), Some(&champ_key));
+        assert_eq!(counts.get(&champ_key), Some(&1));
+
+        let freqs = marker_frequencies(&archive);
+        let common_cell = archive
+            .iter()
+            .find(|(k, _)| **k != champ_key)
+            .map(|(_, c)| c)
+            .unwrap();
+        assert!(
+            cell_weight(&archive[&champ_key], &freqs, archive.len(), 1, true)
+                > cell_weight(common_cell, &freqs, archive.len(), 0, false) * 16
+        );
+
+        prune_archive(&mut archive, &mut snapshots, 3);
+        assert_eq!(archive.len(), 3);
+        assert!(
+            archive.contains_key(&champ_key),
+            "guidance champion must survive eviction even with lower score"
         );
     }
 }

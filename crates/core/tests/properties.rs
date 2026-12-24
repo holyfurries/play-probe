@@ -1,6 +1,7 @@
 use hegel::{TestCase, generators as gs};
 use play_probe_core::{
-    Assertions, CampaignReport, Environment, SeedRng, compare_campaigns, replay_trace, shrink_trace,
+    Assertions, CampaignReport, Environment, GuidanceDirection, SeedRng, compare_campaigns,
+    replay_trace, shrink_trace,
 };
 
 #[derive(Clone, Debug)]
@@ -87,6 +88,133 @@ fn assertions_always_and_sometimes_match_reference_model(tc: TestCase) {
 
     assert_eq!(always_only.is_passing(), obs.iter().all(|&b| b));
     assert_eq!(sometimes_only.is_passing(), obs.iter().any(|&b| b));
+}
+
+#[hegel::test]
+fn numeric_and_boolean_guidance_match_reference_model(tc: TestCase) {
+    let vals = tc.draw(
+        gs::vecs(gs::integers::<i16>().min_value(-100).max_value(100))
+            .min_size(1)
+            .max_size(24),
+    );
+    let limit = tc.draw(gs::integers::<i16>().min_value(-100).max_value(100));
+    let clauses = tc.draw(
+        gs::vecs(gs::vecs(gs::booleans()).min_size(1).max_size(4))
+            .min_size(1)
+            .max_size(12),
+    );
+
+    let mut a = Assertions::default();
+    for (step, &v) in vals.iter().enumerate() {
+        a.at_step(step);
+        let vf = f64::from(v);
+        let lf = f64::from(limit);
+        a.maximize("pure_max", vf);
+        a.minimize("pure_min", vf);
+        a.always_lte("inv_lte", vf, lf);
+        a.always_gte("inv_gte", vf, lf);
+        a.sometimes_gte("reach_gte", vf, lf);
+        a.sometimes_lte("reach_lte", vf, lf);
+    }
+    // Non-finite samples must be ignored by guidance and fail `always_*` comparisons.
+    let mut non_finite = Assertions::default();
+    non_finite.at_step(0);
+    non_finite.maximize("pure_max", f64::NAN);
+    non_finite.always_lte("nan_inv", f64::INFINITY, 10.0);
+    assert!(non_finite.guidance().get("pure_max").is_none());
+    assert!(!non_finite.is_passing());
+
+    let max_val = f64::from(*vals.iter().max().unwrap());
+    let min_val = f64::from(*vals.iter().min().unwrap());
+    let limit_f = f64::from(limit);
+
+    let g_max = &a.guidance()["pure_max"];
+    assert_eq!(g_max.direction, GuidanceDirection::Maximize);
+    assert_eq!(g_max.best, max_val);
+    assert_eq!(g_max.samples, vals.len() as u64);
+    assert_eq!(g_max.margin_to_target(), None);
+
+    let g_min = &a.guidance()["pure_min"];
+    assert_eq!(g_min.direction, GuidanceDirection::Minimize);
+    assert_eq!(g_min.best, min_val);
+
+    let g_inv_lte = &a.guidance()["inv_lte"];
+    assert_eq!(g_inv_lte.direction, GuidanceDirection::Maximize);
+    assert_eq!(g_inv_lte.best, max_val);
+    assert_eq!(g_inv_lte.margin_to_target(), Some(max_val - limit_f));
+    assert_eq!(
+        a.properties()["inv_lte"].is_satisfied(),
+        vals.iter().all(|&v| v <= limit)
+    );
+
+    let g_inv_gte = &a.guidance()["inv_gte"];
+    assert_eq!(g_inv_gte.direction, GuidanceDirection::Minimize);
+    assert_eq!(g_inv_gte.best, min_val);
+    assert_eq!(g_inv_gte.margin_to_target(), Some(limit_f - min_val));
+    assert_eq!(
+        a.properties()["inv_gte"].is_satisfied(),
+        vals.iter().all(|&v| v >= limit)
+    );
+
+    assert_eq!(
+        a.properties()["reach_gte"].is_satisfied(),
+        vals.iter().any(|&v| v >= limit)
+    );
+    assert_eq!(
+        a.properties()["reach_lte"].is_satisfied(),
+        vals.iter().any(|&v| v <= limit)
+    );
+
+    // Boolean guidance: sometimes_all maximizes satisfied count, always_some minimizes it.
+    let mut bool_a = Assertions::default();
+    let mut max_sat = 0_usize;
+    let mut min_sat = usize::MAX;
+    for (step, row) in clauses.iter().enumerate() {
+        bool_a.at_step(step);
+        let pairs: Vec<(&str, bool)> = row.iter().map(|&b| ("c", b)).collect();
+        let sat = row.iter().filter(|&&b| b).count();
+        max_sat = max_sat.max(sat);
+        min_sat = min_sat.min(sat);
+        bool_a.sometimes_all("all_ok", &pairs);
+        bool_a.always_some("some_ok", &pairs);
+    }
+    assert_eq!(bool_a.guidance()["all_ok"].best, max_sat as f64);
+    assert_eq!(bool_a.guidance()["some_ok"].best, min_sat as f64);
+    assert_eq!(
+        bool_a.properties()["all_ok"].is_satisfied(),
+        clauses.iter().any(|r| r.iter().all(|&b| b))
+    );
+    assert_eq!(
+        bool_a.properties()["some_ok"].is_satisfied(),
+        clauses.iter().all(|r| r.iter().any(|&b| b))
+    );
+
+    // Merging Assertions preserves best value and earliest best_step regardless of order.
+    let split = vals.len() / 2;
+    let mut left = Assertions::default();
+    let mut right = Assertions::default();
+    for (step, &v) in vals.iter().enumerate() {
+        let dst = if step < split { &mut left } else { &mut right };
+        dst.at_step(step);
+        dst.maximize("pure_max", f64::from(v));
+        dst.minimize("pure_min", f64::from(v));
+    }
+    let mut ab = left.clone();
+    ab.merge(right.clone());
+    let mut ba = right;
+    ba.merge(left);
+    assert_eq!(ab.guidance()["pure_max"].best, max_val);
+    assert_eq!(ba.guidance()["pure_max"].best, max_val);
+    assert_eq!(
+        ab.guidance()["pure_max"].best_step,
+        ba.guidance()["pure_max"].best_step
+    );
+    assert_eq!(ab.guidance()["pure_min"].best, min_val);
+    assert_eq!(ba.guidance()["pure_min"].best, min_val);
+    assert_eq!(
+        ab.guidance()["pure_min"].best_step,
+        ba.guidance()["pure_min"].best_step
+    );
 }
 
 #[hegel::test]
