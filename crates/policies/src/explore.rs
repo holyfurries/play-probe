@@ -1362,15 +1362,47 @@ fn build_hold_portfolio(max_hold_steps: usize) -> Vec<usize> {
     holds
 }
 
+fn marker_frequencies<A>(archive: &BTreeMap<CellKey, ArchiveCell<A>>) -> BTreeMap<String, usize> {
+    let mut freqs = BTreeMap::new();
+    for cell in archive.values() {
+        for marker in &cell.reached {
+            *freqs.entry(marker.clone()).or_insert(0) += 1;
+        }
+    }
+    freqs
+}
+
+fn cell_rarity<A>(
+    cell: &ArchiveCell<A>,
+    freqs: &BTreeMap<String, usize>,
+    archive_len: usize,
+) -> (usize, usize) {
+    if cell.reached.is_empty() {
+        return (0, archive_len.max(1));
+    }
+    let mut unique = 0_usize;
+    let mut rarest = usize::MAX;
+    for marker in &cell.reached {
+        let count = freqs.get(marker).copied().unwrap_or(1);
+        if count <= 1 {
+            unique += 1;
+        }
+        rarest = rarest.min(count);
+    }
+    (unique, rarest.max(1))
+}
+
 fn select_parent_key<A>(
     archive: &BTreeMap<CellKey, ArchiveCell<A>>,
     max_steps_per_episode: usize,
     rng: &mut SeedRng,
 ) -> Option<CellKey> {
+    let freqs = marker_frequencies(archive);
+    let archive_len = archive.len().max(1);
     let total_weight: u64 = archive
         .values()
         .filter(|cell| cell.step < max_steps_per_episode)
-        .map(cell_weight)
+        .map(|cell| cell_weight(cell, &freqs, archive_len))
         .sum();
     if total_weight == 0 {
         return None;
@@ -1380,7 +1412,7 @@ fn select_parent_key<A>(
         if cell.step >= max_steps_per_episode {
             continue;
         }
-        let weight = cell_weight(cell);
+        let weight = cell_weight(cell, &freqs, archive_len);
         if pick < weight {
             return Some(*key);
         }
@@ -1389,11 +1421,22 @@ fn select_parent_key<A>(
     unreachable!("weighted selection must find an eligible cell")
 }
 
-fn cell_weight<A>(cell: &ArchiveCell<A>) -> u64 {
+fn cell_weight<A>(
+    cell: &ArchiveCell<A>,
+    freqs: &BTreeMap<String, usize>,
+    archive_len: usize,
+) -> u64 {
     let denom = (cell.selections + 1).saturating_mul(cell.selections + 1);
     let base = (1_000_000_u64 / denom).max(1);
     let milestone_bonus = 1_u64 + (cell.reached.len() as u64).min(8);
+    let (_, rarest_freq) = cell_rarity(cell, freqs, archive_len);
+    let rarity_bonus = if cell.reached.is_empty() {
+        1_u64
+    } else {
+        ((archive_len as u64) / (rarest_freq as u64).max(1)).clamp(1, 16)
+    };
     base.saturating_mul(milestone_bonus)
+        .saturating_mul(rarity_bonus)
 }
 
 fn build_candidate<E: Environment, R: RewindOps<E>>(
@@ -1551,13 +1594,21 @@ fn prune_archive<A, S>(
     snapshots: &mut BTreeMap<CellKey, S>,
     max_cells: usize,
 ) {
+    if archive.len() <= max_cells {
+        return;
+    }
+    let mut freqs = marker_frequencies(archive);
     while archive.len() > max_cells {
+        let archive_len = archive.len();
         let victim = archive
             .iter()
             .min_by(|(_, a), (_, b)| {
-                a.reached
-                    .len()
-                    .cmp(&b.reached.len())
+                let (a_unique, a_rarest) = cell_rarity(a, &freqs, archive_len);
+                let (b_unique, b_rarest) = cell_rarity(b, &freqs, archive_len);
+                a_unique
+                    .cmp(&b_unique)
+                    .then_with(|| a.reached.len().cmp(&b.reached.len()))
+                    .then_with(|| b_rarest.cmp(&a_rarest))
                     .then_with(|| a.score.total_cmp(&b.score))
                     .then_with(|| b.selections.cmp(&a.selections))
                     .then_with(|| b.step.cmp(&a.step))
@@ -1565,7 +1616,13 @@ fn prune_archive<A, S>(
             })
             .map(|(k, _)| *k);
         if let Some(key) = victim {
-            archive.remove(&key);
+            if let Some(removed) = archive.remove(&key) {
+                for marker in &removed.reached {
+                    if let Some(count) = freqs.get_mut(marker) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
             snapshots.remove(&key);
         } else {
             break;
@@ -1598,4 +1655,66 @@ fn quantize_score(score: f64) -> u64 {
     let scaled = (score.abs().log2() * 2.0).floor();
     let bucket = (scaled.clamp(-64.0, 128.0) as i64 + 65) as u64;
     sign_bit | bucket
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_cell(id: u64, score: f64, reached: &[&str]) -> (CellKey, ArchiveCell<u8>) {
+        let reached_vec: Vec<String> = reached.iter().map(|s| (*s).to_owned()).collect();
+        let key = CellKey {
+            state_cell: id,
+            reached_hash: hash_reached_markers(&reached_vec),
+            fault_mask: 0,
+        };
+        let cell = ArchiveCell {
+            key,
+            cell_id: key.cell_id(),
+            seed: 1,
+            fault_mask: 0,
+            step: 10,
+            score,
+            state_hash: id,
+            reached: reached_vec,
+            first_hits: BTreeMap::new(),
+            events: BTreeMap::new(),
+            actions: vec![0; 10],
+            visits: 1,
+            selections: 0,
+            discoveries: 0,
+            failures_from_here: 0,
+        };
+        (key, cell)
+    }
+
+    #[test]
+    fn prune_archive_protects_rare_milestone_cells_and_rarity_boosts_selection() {
+        let mut archive = BTreeMap::new();
+        let mut snapshots = BTreeMap::new();
+        for id in 0..8 {
+            let (k, c) = dummy_cell(id, 100.0 + id as f64, &["common"]);
+            archive.insert(k, c);
+            snapshots.insert(k, id);
+        }
+        let (rare_key, rare_cell) = dummy_cell(99, 1.0, &["rare_room"]);
+        archive.insert(rare_key, rare_cell);
+        snapshots.insert(rare_key, 99);
+
+        let freqs = marker_frequencies(&archive);
+        let common_cell = archive.values().find(|c| c.reached[0] == "common").unwrap();
+        let rare_ref = &archive[&rare_key];
+        assert!(
+            cell_weight(rare_ref, &freqs, archive.len())
+                > cell_weight(common_cell, &freqs, archive.len()) * 4
+        );
+
+        prune_archive(&mut archive, &mut snapshots, 3);
+        assert_eq!(archive.len(), 3);
+        assert_eq!(snapshots.len(), 3);
+        assert!(
+            archive.contains_key(&rare_key),
+            "sole witness of rare milestone must survive eviction"
+        );
+    }
 }
