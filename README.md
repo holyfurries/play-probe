@@ -29,15 +29,19 @@ cargo run -p play-probe --features bevy,cli --example closed_door -- \
   replay /tmp/closed-door-run/traces/seed-1.json --minimize
 ```
 
-Run Antithesis-style parallel archive-and-branch exploration on a multi-stage key-door-boss dungeon (no GPU or RL required), warm-start across commits with `--corpus` and `--duration`, batch-replay a regression directory, query episodes offline, and time-travel inspect a finding with a counterfactual action:
+Run Antithesis-style parallel archive-and-branch exploration on a multi-stage key-door-boss dungeon (no GPU or RL required), warm-start across commits with `--corpus` and `--duration`, enable snapshot-accelerated guided lookahead (`--lookahead`), gate regressions with `diff`, batch-replay a regression directory, query episodes offline, and localize failing decisions with `--blame`:
 
 ```sh
 cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
   explore --seed 0 --episodes 8 --max-steps 80 --branches 192 --branch-steps 32 \
-  --wave-size 16 --max-hold 8 --fault-bits 0x3 --workers 4 --out /tmp/dungeon-explore
+  --wave-size 16 --max-hold 8 --lookahead 4 --lookahead-horizon 2 --lookahead-pct 30 \
+  --fault-bits 0x3 --workers 4 --out /tmp/dungeon-explore
 
 cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
   explore --corpus /tmp/dungeon-explore --duration 5s --workers 4 --out /tmp/dungeon-next
+
+cargo run -p play-probe --features cli --bin play-probe -- \
+  diff --root /tmp/dungeon-next --baseline /tmp/dungeon-explore
 
 cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
   replay /tmp/dungeon-explore/traces
@@ -46,15 +50,15 @@ cargo run -p play-probe --features cli --bin play-probe -- \
   query --root /tmp/dungeon-explore --has adjacent_to_live_boss --without never_bypass_live_boss
 
 cargo run -p play-probe --features bevy,cli --example key_door_dungeon -- \
-  inspect /tmp/dungeon-explore/traces/seed-6.json --at 57 --try-action 4
+  inspect /tmp/dungeon-explore/traces/seed-6.json --at 57 --try-action 4 --blame
 ```
 
 Adapters can optionally implement five zero-boilerplate hooks on `Environment` / `BevyGame`:
-- `coverage_cell` for domain-specific archive buckets (room ID, phase, quantized position); otherwise `explore` automatically keys cells by reached `sometimes` milestones and quantized score.
+- `coverage_cell` for domain-specific archive buckets (room ID, phase, quantized position) — otherwise `explore` automatically keys cells by reached `sometimes` milestones and quantized score.
 - `reset` / `reset_app` to reuse an already-constructed Bevy `App` across branches and corpus replays without rebuilding plugins and schedules.
-- `BevySnapshotGame` / `Snapshot` (with `run_bevy_snapshot_cli` / `run_snapshot_cli`) for O(1) in-memory rewinds instead of replaying long prefixes from tick zero.
-- `action_family` for automatic Swarm action-family masking during `explore`.
-- `build_with_faults` / `from_seed_with_faults` (with `--fault-bits` / `--fault-mask`) for deterministic fault injection, paired with non-failing `assertions.event(...)` telemetry and automatic failure-cause correlation clues in `summary.json` and the dashboard.
+- `BevySnapshotGame` / `Snapshot` (with `run_bevy_snapshot_cli` / `run_snapshot_cli`) for O(1) in-memory rewinds instead of replaying long prefixes from tick zero, accelerating both archive branching and `--lookahead` rollouts.
+- `action_family` for automatic Swarm action-family masking, scheduled alongside sticky hold lengths and lookahead horizons by a wave-level UCB1 strategy bandit.
+- `build_with_faults` / `from_seed_with_faults` (with `--fault-bits` / `--fault-mask`) for deterministic fault injection, paired with numeric/boolean guidance (`always_lt`/`lte`/`gt`/`gte`, `sometimes_lt`/`lte`/`gt`/`gte`, `sometimes_all`, `always_some`, `maximize`, `minimize`), non-failing `assertions.event(...)` telemetry, and automatic failure-cause correlation clues in `summary.json` and the dashboard.
 
 Or invoke any configured Cargo target through the thin `play-probe` wrapper:
 

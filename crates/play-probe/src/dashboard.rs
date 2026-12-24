@@ -430,10 +430,54 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                 }
             })
             .collect();
+        let strategy_table = (!exp.strategy_stats.is_empty()).then(|| {
+            let srows: Vec<_> = exp
+                .strategy_stats
+                .iter()
+                .map(|arm| {
+                    let avg_reward = if arm.pulls > 0 {
+                        format!("{:.2}", arm.reward_sum / (arm.pulls as f64))
+                    } else {
+                        "0.00".to_owned()
+                    };
+                    html! {
+                        <tr>
+                            <td><code>{&arm.name}</code></td>
+                            <td>{arm.pulls}</td>
+                            <td>{arm.discoveries}</td>
+                            <td>{arm.milestones}</td>
+                            <td>{arm.guidance_gains}</td>
+                            <td>{arm.failures}</td>
+                            <td><code>{avg_reward}</code></td>
+                        </tr>
+                    }
+                })
+                .collect();
+            html! {
+                <div>
+                    <h3>"Adaptive Strategy Portfolio (UCB1)"</h3>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>"Strategy Arm"</th>
+                                <th>"Pulls"</th>
+                                <th>"New Cells"</th>
+                                <th>"Milestones"</th>
+                                <th>"Guidance Peaks"</th>
+                                <th>"Failures"</th>
+                                <th>"Mean Reward"</th>
+                            </tr>
+                        </thead>
+                        <tbody>{srows}</tbody>
+                    </table>
+                </div>
+            }
+        });
         html! {
             <section>
                 <h2>"Exploration Archive & Frontier"</h2>
                 <p class="summary"><code>{stats_line}</code></p>
+                {strategy_table}
                 <table>
                     <thead>
                         <tr>

@@ -95,6 +95,47 @@ fn main() -> ExitCode {
         return ExitCode::from(play_probe::cli::run_query_dir(&root, &filter, limit) as u8);
     }
 
+    if raw_args.first().and_then(|s| s.to_str()) == Some("diff") {
+        let mut root = std::path::PathBuf::from("play-probe-out");
+        let mut baseline: Option<std::path::PathBuf> = None;
+        let mut opts = play_probe::cli::DiffOptions::default();
+        let mut i = 1;
+        while i < raw_args.len() {
+            match raw_args[i].to_str() {
+                Some("--root") if i + 1 < raw_args.len() => {
+                    root = std::path::PathBuf::from(&raw_args[i + 1]);
+                    i += 2;
+                }
+                Some("--baseline") if i + 1 < raw_args.len() => {
+                    baseline = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                    i += 2;
+                }
+                Some("--allow-sometimes-regression") => {
+                    opts.allow_sometimes_regression = true;
+                    i += 1;
+                }
+                Some("--max-margin-regression") if i + 1 < raw_args.len() => {
+                    match raw_args[i + 1].to_str().and_then(|s| s.parse::<f64>().ok()) {
+                        Some(v) if v.is_finite() && v >= 0.0 => {
+                            opts.max_margin_regression = Some(v)
+                        }
+                        _ => {
+                            eprintln!("runner error: invalid --max-margin-regression");
+                            return ExitCode::from(exit_code::RUNNER_ERROR as u8);
+                        }
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some(base_dir) = baseline else {
+            eprintln!("runner error: diff requires --baseline <dir>");
+            return ExitCode::from(exit_code::RUNNER_ERROR as u8);
+        };
+        return ExitCode::from(play_probe::cli::run_diff_dirs(&root, &base_dir, opts) as u8);
+    }
+
     #[cfg(feature = "dashboard")]
     {
         if raw_args.first().and_then(|s| s.to_str()) == Some("dashboard") {

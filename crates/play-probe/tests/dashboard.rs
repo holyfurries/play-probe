@@ -211,6 +211,7 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
     let overview = handle_request(&out_dir, "/");
     assert_eq!(overview.status, 200);
     assert!(overview.body.contains("Exploration Archive &amp; Frontier"));
+    assert!(overview.body.contains("Adaptive Strategy Portfolio (UCB1)"));
     assert!(overview.body.contains("lookahead probes"));
     assert!(
         overview

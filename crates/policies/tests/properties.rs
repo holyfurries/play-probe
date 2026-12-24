@@ -753,6 +753,25 @@ fn explore_lookahead_matches_across_snapshots_and_workers(tc: TestCase) {
     );
     assert_eq!(prefix.cells.len(), snap_serial.cells.len());
     assert_eq!(snap_serial.cells.len(), snap_parallel.cells.len());
+    let total_pulls: u64 = snap_serial.strategy_stats.iter().map(|s| s.pulls).sum();
+    assert_eq!(total_pulls, snap_serial.branches_run as u64);
+    assert_eq!(
+        prefix.strategy_stats.len(),
+        snap_serial.strategy_stats.len()
+    );
+    assert_eq!(
+        snap_serial.strategy_stats.len(),
+        snap_parallel.strategy_stats.len()
+    );
+    for (a, b) in snap_serial
+        .strategy_stats
+        .iter()
+        .zip(&snap_parallel.strategy_stats)
+    {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.pulls, b.pulls);
+        assert_eq!(a.discoveries, b.discoveries);
+    }
     assert_eq!(
         prefix.guidance_witnesses.len(),
         snap_serial.guidance_witnesses.len()

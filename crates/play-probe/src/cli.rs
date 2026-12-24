@@ -10,10 +10,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use play_probe_core::{
     Assertions, CampaignConfig, Environment, Episode, GuidanceDirection, Outcome, PropertyKind,
-    Snapshot, minimize_failure, replay_checked_with_faults, run_campaign_parallel_with,
+    Snapshot, find_divergence_decision, minimize_failure, replay_checked_with_faults,
+    run_campaign_parallel_with,
 };
 use play_probe_policies::explore::{
-    CorpusTrace, ExploreConfig, ExploreError, ExploreReport, GuidanceWitness,
+    CorpusTrace, ExploreConfig, ExploreError, ExploreReport, GuidanceWitness, StrategyArmStats,
     explore_snapshotted_with_corpus, explore_with_corpus,
 };
 use play_probe_policies::{RandomPolicy, StickyRandomPolicy};
@@ -125,6 +126,8 @@ pub struct ExplorationSummary {
     pub corpus_cells_seeded: usize,
     #[serde(default)]
     pub corpus_truncated: usize,
+    #[serde(default)]
+    pub strategy_stats: Vec<StrategyArmStats>,
     pub cells_discovered: usize,
     pub frontier: Vec<CellSummary>,
 }
@@ -427,6 +430,217 @@ pub fn run_query_dir(root: &Path, filter: &QueryFilter, limit: usize) -> i32 {
     exit_code::PASS
 }
 
+/// Regression-gate options for [`compare_summaries`] and [`run_diff_dirs`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiffOptions {
+    pub allow_sometimes_regression: bool,
+    pub max_margin_regression: Option<f64>,
+}
+
+/// Single regression detected between a baseline and current campaign summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRegression {
+    pub kind: String,
+    pub name: String,
+    pub detail: String,
+}
+
+/// Headless A/B regression report between two campaign summaries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub passed: bool,
+    pub regressions: Vec<DiffRegression>,
+    pub improvements: Vec<String>,
+}
+
+/// Compare `current` against `baseline` for invariant regressions, lost `sometimes`
+/// reachability coverage, and optional safety-margin / guidance peak regressions.
+pub fn compare_summaries(baseline: &Summary, current: &Summary, opts: DiffOptions) -> DiffReport {
+    let mut regressions = Vec::new();
+    let mut improvements = Vec::new();
+
+    let base_props: BTreeMap<&str, &PropertySummary> = baseline
+        .properties
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    let cur_props: BTreeMap<&str, &PropertySummary> = current
+        .properties
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+
+    let all_props: BTreeSet<&str> = base_props.keys().chain(cur_props.keys()).copied().collect();
+    for name in all_props {
+        match (base_props.get(name), cur_props.get(name)) {
+            (Some(b), Some(c)) => match c.kind {
+                PropertyKind::Always => {
+                    if b.satisfied && !c.satisfied {
+                        regressions.push(DiffRegression {
+                            kind: "always".to_owned(),
+                            name: name.to_owned(),
+                            detail: format!("PASS -> FAIL ({} failing check(s))", c.failed_count),
+                        });
+                    } else if !b.satisfied && c.satisfied {
+                        improvements.push(format!("always {name}: FAIL -> PASS"));
+                    }
+                }
+                PropertyKind::Sometimes => {
+                    if b.satisfied && !c.satisfied && !opts.allow_sometimes_regression {
+                        regressions.push(DiffRegression {
+                            kind: "sometimes".to_owned(),
+                            name: name.to_owned(),
+                            detail: format!("HIT -> UNHIT ({} runs -> 0 runs)", b.seeds_hit),
+                        });
+                    } else if !b.satisfied && c.satisfied {
+                        improvements.push(format!(
+                            "sometimes {name}: UNHIT -> HIT ({} runs)",
+                            c.seeds_hit
+                        ));
+                    }
+                }
+            },
+            (None, Some(c)) => {
+                if c.kind == PropertyKind::Always && !c.satisfied {
+                    regressions.push(DiffRegression {
+                        kind: "always".to_owned(),
+                        name: name.to_owned(),
+                        detail: format!("NEW FAIL ({} failing check(s))", c.failed_count),
+                    });
+                } else if c.kind == PropertyKind::Sometimes && c.satisfied {
+                    improvements.push(format!("sometimes {name}: NEW HIT ({} runs)", c.seeds_hit));
+                }
+            }
+            (Some(_), None) | (None, None) => {}
+        }
+    }
+
+    let base_guidance: BTreeMap<&str, &GuidanceSummary> = baseline
+        .guidance
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
+    let cur_guidance: BTreeMap<&str, &GuidanceSummary> = current
+        .guidance
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
+
+    for (name, cg) in &cur_guidance {
+        let Some(bg) = base_guidance.get(name) else {
+            continue;
+        };
+        if bg.direction != cg.direction {
+            continue;
+        }
+        let gain = cg.direction.improvement(bg.best, cg.best);
+        let is_always_inv = cur_props
+            .get(name)
+            .is_some_and(|p| p.kind == PropertyKind::Always);
+
+        if let Some(tol) = opts.max_margin_regression {
+            if is_always_inv && gain > tol {
+                regressions.push(DiffRegression {
+                    kind: "safety_margin".to_owned(),
+                    name: (*name).to_owned(),
+                    detail: format!(
+                        "{:.2} -> {:.2} (closer to limit by {:.2}, tol {:.2})",
+                        bg.best, cg.best, gain, tol
+                    ),
+                });
+            } else if !is_always_inv && -gain > tol {
+                regressions.push(DiffRegression {
+                    kind: "guidance".to_owned(),
+                    name: (*name).to_owned(),
+                    detail: format!(
+                        "{:.2} -> {:.2} ({:+.2}, tol {:.2})",
+                        bg.best, cg.best, gain, tol
+                    ),
+                });
+            }
+        }
+        if !is_always_inv && gain > f64::EPSILON {
+            improvements.push(format!(
+                "guidance {name}: {:.2} -> {:.2} ({gain:+.2})",
+                bg.best, cg.best
+            ));
+        } else if is_always_inv && gain < -f64::EPSILON {
+            improvements.push(format!(
+                "safety_margin {name}: {:.2} -> {:.2} (more headroom by {:.2})",
+                bg.best, cg.best, -gain
+            ));
+        }
+    }
+
+    DiffReport {
+        passed: regressions.is_empty(),
+        regressions,
+        improvements,
+    }
+}
+
+/// Compare two saved campaign directories offline and return CI exit code
+/// `PASS` (0) or `ASSERTION_FAILED` (1) when regression gates trigger.
+pub fn run_diff_dirs(root: &Path, baseline: &Path, opts: DiffOptions) -> i32 {
+    let read_summary = |dir: &Path| -> Result<Summary, i32> {
+        let raw = match fs::read_to_string(dir.join("summary.json")) {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!(
+                    "runner error: failed to read {}/summary.json: {err}",
+                    dir.display()
+                );
+                return Err(exit_code::RUNNER_ERROR);
+            }
+        };
+        serde_json::from_str(&raw).map_err(|err| {
+            eprintln!(
+                "runner error: invalid {}/summary.json: {err}",
+                dir.display()
+            );
+            exit_code::RUNNER_ERROR
+        })
+    };
+
+    let cur = match read_summary(root) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let base = match read_summary(baseline) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let report = compare_summaries(&base, &cur, opts);
+    if report.passed {
+        println!(
+            "DIFF PASS: 0 regressions, {} improvement(s) ({} vs baseline {})",
+            report.improvements.len(),
+            root.display(),
+            baseline.display()
+        );
+        for imp in report.improvements.iter().take(8) {
+            println!("  + {imp}");
+        }
+        exit_code::PASS
+    } else {
+        eprintln!(
+            "DIFF FAIL: {} regression(s), {} improvement(s) ({} vs baseline {})",
+            report.regressions.len(),
+            report.improvements.len(),
+            root.display(),
+            baseline.display()
+        );
+        for reg in &report.regressions {
+            eprintln!("  - [{}] {}: {}", reg.kind, reg.name, reg.detail);
+        }
+        for imp in report.improvements.iter().take(6) {
+            println!("  + {imp}");
+        }
+        exit_code::ASSERTION_FAILED
+    }
+}
+
 fn parse_duration_ms(input: &str) -> Result<u64, String> {
     let trimmed = input.trim().to_ascii_lowercase();
     let (digits, mult) = if let Some(s) = trimmed.strip_suffix("ms") {
@@ -574,6 +788,12 @@ enum Command {
         /// Maximum shrinking attempts when `--minimize` is set.
         #[arg(long, default_value_t = 64)]
         max_minimize_attempts: usize,
+        /// Localize the latest decision ("point of no return") where an alternative avoided failure.
+        #[arg(long)]
+        blame: bool,
+        /// Maximum steps scanned backwards when `--blame` is set.
+        #[arg(long, default_value_t = 16)]
+        blame_lookback: usize,
     },
     /// Time-travel to a step in a saved trace, inspect state, and optionally test counterfactual actions.
     Inspect {
@@ -585,6 +805,27 @@ enum Command {
         /// Counterfactual legal-action index to apply from `--at` (repeatable).
         #[arg(long = "try-action")]
         try_actions: Vec<usize>,
+        /// Automatically localize the critical "point of no return" decision for a failing trace.
+        #[arg(long)]
+        blame: bool,
+        /// Maximum steps scanned backwards when `--blame` is set.
+        #[arg(long, default_value_t = 16)]
+        blame_lookback: usize,
+    },
+    /// Compare a saved campaign against a baseline and fail on invariant, coverage, or margin regressions.
+    Diff {
+        /// Current campaign output directory containing `summary.json`.
+        #[arg(long, default_value = "play-probe-out")]
+        root: PathBuf,
+        /// Baseline campaign output directory containing `summary.json`.
+        #[arg(long)]
+        baseline: PathBuf,
+        /// Allow previously hit `sometimes` properties to go unhit without failing the gate.
+        #[arg(long)]
+        allow_sometimes_regression: bool,
+        /// Fail if any safety margin or guidance peak regresses beyond this tolerance.
+        #[arg(long)]
+        max_margin_regression: Option<f64>,
     },
     /// Query a saved campaign's `summary.json` for co-occurring markers, events, faults, and outcomes.
     Query {
@@ -1000,12 +1241,37 @@ where
             trace,
             minimize,
             max_minimize_attempts,
-        } => execute_replay::<E, F>(meta, &trace, minimize, max_minimize_attempts, check),
+            blame,
+            blame_lookback,
+        } => execute_replay::<E, F>(
+            meta,
+            &trace,
+            minimize,
+            max_minimize_attempts,
+            blame,
+            blame_lookback,
+            check,
+        ),
         Command::Inspect {
             trace,
             at,
             try_actions,
-        } => execute_inspect::<E, F>(meta, &trace, at, &try_actions, check),
+            blame,
+            blame_lookback,
+        } => execute_inspect::<E, F>(meta, &trace, at, &try_actions, blame, blame_lookback, check),
+        Command::Diff {
+            root,
+            baseline,
+            allow_sometimes_regression,
+            max_margin_regression,
+        } => run_diff_dirs(
+            &root,
+            &baseline,
+            DiffOptions {
+                allow_sometimes_regression,
+                max_margin_regression,
+            },
+        ),
         Command::Query {
             root,
             has,
@@ -1505,6 +1771,7 @@ where
         corpus_traces: report.corpus.traces_loaded,
         corpus_cells_seeded: report.corpus.cells_seeded,
         corpus_truncated: report.corpus.truncated_traces,
+        strategy_stats: report.strategy_stats,
         cells_discovered: report.cells.len(),
         frontier,
     };
@@ -2147,6 +2414,8 @@ fn execute_replay<E, F>(
     trace_path: &Path,
     minimize: bool,
     max_minimize_attempts: usize,
+    blame: bool,
+    blame_lookback: usize,
     check: &F,
 ) -> i32
 where
@@ -2171,8 +2440,15 @@ where
         let mut diverged = 0_usize;
         let mut errors = 0_usize;
         for file in &files {
-            match execute_replay_single::<E, F>(meta, file, minimize, max_minimize_attempts, check)
-            {
+            match execute_replay_single::<E, F>(
+                meta,
+                file,
+                minimize,
+                max_minimize_attempts,
+                blame,
+                blame_lookback,
+                check,
+            ) {
                 exit_code::PASS => passed += 1,
                 exit_code::ASSERTION_FAILED => failed += 1,
                 exit_code::REPLAY_DIVERGENCE => diverged += 1,
@@ -2198,14 +2474,25 @@ where
         };
     }
 
-    execute_replay_single::<E, F>(meta, trace_path, minimize, max_minimize_attempts, check)
+    execute_replay_single::<E, F>(
+        meta,
+        trace_path,
+        minimize,
+        max_minimize_attempts,
+        blame,
+        blame_lookback,
+        check,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_replay_single<E, F>(
     meta: &AdapterMeta,
     trace_path: &Path,
     minimize: bool,
     max_minimize_attempts: usize,
+    blame: bool,
+    blame_lookback: usize,
     check: &F,
 ) -> i32
 where
@@ -2294,6 +2581,17 @@ where
                 );
             }
         }
+        if blame
+            && let Some(div) = find_divergence_decision::<E, _>(
+                saved.seed,
+                saved.fault_mask,
+                &saved.actions,
+                blame_lookback,
+                &mut check_mut,
+            )
+        {
+            print_divergence_report(&div);
+        }
         return exit_code::ASSERTION_FAILED;
     }
 
@@ -2320,6 +2618,8 @@ fn execute_inspect<E, F>(
     trace_path: &Path,
     at: Option<usize>,
     try_actions: &[usize],
+    blame: bool,
+    blame_lookback: usize,
     check: &F,
 ) -> i32
 where
@@ -2528,10 +2828,44 @@ where
         }
     }
 
+    if blame {
+        let mut check_mut = |e: &E, a: &mut Assertions| check(e, a);
+        if let Some(div) = find_divergence_decision::<E, _>(
+            saved.seed,
+            saved.fault_mask,
+            &saved.actions,
+            blame_lookback,
+            &mut check_mut,
+        ) {
+            print_divergence_report(&div);
+        } else {
+            println!("BLAME: trace does not reproduce an always assertion failure");
+        }
+    }
+
     if !always_failures(&assertions).is_empty() {
         exit_code::ASSERTION_FAILED
     } else {
         exit_code::PASS
+    }
+}
+
+fn print_divergence_report<A: std::fmt::Debug>(div: &play_probe_core::DivergenceReport<A>) {
+    if let Some(step) = div.critical_step {
+        let lead = div.failing_step.saturating_sub(step + 1);
+        println!(
+            "BLAME: point of no return at step {step} ({lead} step(s) before failure @ step {}): recorded {:?}, safe alternative {:?} ({}/{} legal actions avoided failure)",
+            div.failing_step,
+            div.recorded_action,
+            div.safe_alternative,
+            div.safe_alternatives_count,
+            div.total_legal_actions
+        );
+    } else {
+        println!(
+            "BLAME: no single-decision alternative avoided failure within {} step(s) before step {}",
+            div.steps_scanned, div.failing_step
+        );
     }
 }
 

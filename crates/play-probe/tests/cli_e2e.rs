@@ -639,3 +639,143 @@ fn explore_lookahead_and_guidance_emits_traces_margins_and_replays_cleanly() {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn blame_and_diff_regression_gate_catch_always_sometimes_and_margin_regressions() {
+    use play_probe::cli::{DiffOptions, compare_summaries, run_diff_dirs};
+
+    let broken_dir = temp_out_dir("diff-broken");
+    let fixed_dir = temp_out_dir("diff-fixed");
+
+    let check_broken = |env: &BevyEnv<DoorGame<false>>, a: &mut Assertions| {
+        env.check(a);
+        let state = env.world().resource::<RoomState>();
+        a.always_lte("pos_limit", f64::from(state.player_x), 6.0);
+        a.maximize("furthest_x", f64::from(state.player_x));
+    };
+    let check_fixed = |env: &BevyEnv<DoorGame<true>>, a: &mut Assertions| {
+        env.check(a);
+        let state = env.world().resource::<RoomState>();
+        a.always_lte("pos_limit", f64::from(state.player_x), 6.0);
+        a.maximize("furthest_x", f64::from(state.player_x));
+    };
+
+    let code_broken = run_snapshot_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "20",
+            "--branches",
+            "32",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--out",
+            broken_dir.to_str().unwrap(),
+        ]),
+        meta(),
+        check_broken,
+    );
+    assert_eq!(code_broken, exit_code::ASSERTION_FAILED);
+
+    let broken_summary: Summary =
+        serde_json::from_str(&fs::read_to_string(broken_dir.join("summary.json")).unwrap())
+            .unwrap();
+    let finding_path = broken_dir.join(&broken_summary.findings[0].trace_file);
+
+    // --blame on replay and inspect reproduces and localizes cleanly.
+    let blame_replay = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "replay",
+            finding_path.to_str().unwrap(),
+            "--blame",
+        ]),
+        meta(),
+        check_broken,
+    );
+    assert_eq!(blame_replay, exit_code::ASSERTION_FAILED);
+
+    let blame_inspect = run_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "inspect",
+            finding_path.to_str().unwrap(),
+            "--blame",
+        ]),
+        meta(),
+        check_broken,
+    );
+    assert_eq!(blame_inspect, exit_code::ASSERTION_FAILED);
+
+    let code_fixed = run_snapshot_cli_from::<BevyEnv<DoorGame<true>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "20",
+            "--branches",
+            "32",
+            "--branch-steps",
+            "8",
+            "--wave-size",
+            "8",
+            "--out",
+            fixed_dir.to_str().unwrap(),
+        ]),
+        meta(),
+        check_fixed,
+    );
+    assert_eq!(code_fixed, exit_code::PASS);
+
+    // Fixed vs broken baseline passes, while broken vs fixed baseline fails CI gate.
+    assert_eq!(
+        run_diff_dirs(&fixed_dir, &broken_dir, DiffOptions::default()),
+        exit_code::PASS
+    );
+    assert_eq!(
+        run_diff_dirs(&broken_dir, &fixed_dir, DiffOptions::default()),
+        exit_code::ASSERTION_FAILED
+    );
+
+    // Verify sometimes-regression and safety-margin tolerance gates directly.
+    let fixed_summary: Summary =
+        serde_json::from_str(&fs::read_to_string(fixed_dir.join("summary.json")).unwrap()).unwrap();
+    let mut regressed = fixed_summary.clone();
+    if let Some(g) = regressed
+        .guidance
+        .iter_mut()
+        .find(|g| g.name == "pos_limit")
+    {
+        // Adversarial always_lte peak moving closer to limit shrinks safety headroom.
+        g.best += 3.0;
+    }
+    let margin_fail = compare_summaries(
+        &fixed_summary,
+        &regressed,
+        DiffOptions {
+            allow_sometimes_regression: false,
+            max_margin_regression: Some(1.0),
+        },
+    );
+    assert!(!margin_fail.passed);
+    assert!(
+        margin_fail
+            .regressions
+            .iter()
+            .any(|r| r.kind == "safety_margin" && r.name == "pos_limit")
+    );
+
+    let _ = fs::remove_dir_all(&broken_dir);
+    let _ = fs::remove_dir_all(&fixed_dir);
+}

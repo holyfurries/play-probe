@@ -7,17 +7,17 @@ pub use play_probe_core as core;
 pub use play_probe_policies as policies;
 
 pub use play_probe_core::{
-    AbComparison, Assertions, CampaignConfig, CampaignReport, Environment, Episode, EventStats,
-    GuidanceDirection, GuidanceStats, Outcome, PairedScores, Policy, PropertyKind, PropertyStats,
-    ReplayOutcome, SeedRng, Snapshot, Trace, compare_campaigns, minimize_failure, replay_checked,
-    replay_checked_with_faults, replay_trace, run_campaign, run_campaign_parallel,
-    run_campaign_parallel_with, shrink_trace,
+    AbComparison, Assertions, CampaignConfig, CampaignReport, DivergenceReport, Environment,
+    Episode, EventStats, GuidanceDirection, GuidanceStats, Outcome, PairedScores, Policy,
+    PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Snapshot, Trace, compare_campaigns,
+    find_divergence_decision, minimize_failure, replay_checked, replay_checked_with_faults,
+    replay_trace, run_campaign, run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
 };
 pub use play_probe_policies::explore::{
     ArchiveCell, CellKey, CorpusStats, CorpusTrace, ExploreConfig, ExploreError, ExploreReport,
-    GuidanceWitness, MilestoneWitness, explore, explore_snapshotted, explore_snapshotted_with,
-    explore_snapshotted_with_corpus, explore_with, explore_with_corpus, verify_reset_equivalence,
-    verify_snapshot_roundtrip,
+    GuidanceWitness, MilestoneWitness, StrategyArmStats, StrategyKind, explore,
+    explore_snapshotted, explore_snapshotted_with, explore_snapshotted_with_corpus, explore_with,
+    explore_with_corpus, verify_reset_equivalence, verify_snapshot_roundtrip,
 };
 pub use play_probe_policies::{
     ActionPrior, GuidedMctsPolicy, Hierarchy, MctsPolicy, RandomPolicy, SearchProfile,

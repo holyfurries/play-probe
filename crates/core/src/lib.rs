@@ -1268,3 +1268,151 @@ fn total_always_failures(assertions: &Assertions) -> u64 {
         .map(|s| s.failed_count)
         .sum()
 }
+
+/// Counterfactual failure-localization result identifying the latest decision
+/// ("point of no return") where an alternative legal action avoided an `always`
+/// invariant failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DivergenceReport<A> {
+    pub failing_step: usize,
+    pub failed_assertions: Vec<String>,
+    /// Latest decision index (`0..failing_step`) where a legal alternative avoided failure.
+    pub critical_step: Option<usize>,
+    /// Action recorded at `critical_step`.
+    pub recorded_action: Option<A>,
+    /// First legal alternative action at `critical_step` that avoided failure.
+    pub safe_alternative: Option<A>,
+    /// Number of legal alternatives at `critical_step` that avoided failure.
+    pub safe_alternatives_count: usize,
+    /// Total legal actions available at `critical_step`.
+    pub total_legal_actions: usize,
+    /// Number of decision steps scanned backwards from `failing_step`.
+    pub steps_scanned: usize,
+}
+
+/// Localize the latest decision ("point of no return") in a failing trace where
+/// choosing an alternative legal action avoids the `always` failure.
+///
+/// Returns `None` if the trace does not reproduce a legal failure.
+pub fn find_divergence_decision<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    actions: &[E::Action],
+    max_lookback: usize,
+    check: &mut F,
+) -> Option<DivergenceReport<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    let base = replay_checked_with_faults::<E, F>(seed, fault_mask, actions, check);
+    if base.illegal_action_at_step.is_some() || !base.failed() {
+        return None;
+    }
+    let failing_step = base.first_failing_step?;
+    if failing_step == 0 || max_lookback == 0 {
+        return Some(DivergenceReport {
+            failing_step,
+            failed_assertions: base.failed_assertions,
+            critical_step: None,
+            recorded_action: None,
+            safe_alternative: None,
+            safe_alternatives_count: 0,
+            total_legal_actions: 0,
+            steps_scanned: 0,
+        });
+    }
+
+    let mut env = E::from_seed_with_faults(seed, fault_mask);
+    let mut legal = Vec::new();
+    let mut probe_legal = Vec::new();
+    let start_step = failing_step.saturating_sub(max_lookback);
+    let mut steps_scanned = 0_usize;
+
+    for decision_step in (start_step..failing_step).rev() {
+        steps_scanned += 1;
+        env.reset(seed, fault_mask);
+        for act in &actions[..decision_step] {
+            env.step(act);
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        let total_legal_actions = legal.len();
+        let recorded = &actions[decision_step];
+
+        let mut safe_alternative = None;
+        let mut safe_alternatives_count = 0_usize;
+
+        for alt in &legal {
+            if alt == recorded {
+                continue;
+            }
+            env.reset(seed, fault_mask);
+            let mut assertions = Assertions::default();
+            assertions.at_step(0);
+            check(&env, &mut assertions);
+            for (idx, act) in actions[..decision_step].iter().enumerate() {
+                env.step(act);
+                assertions.at_step(idx + 1);
+                check(&env, &mut assertions);
+            }
+            env.step(alt);
+            assertions.at_step(decision_step + 1);
+            check(&env, &mut assertions);
+
+            let mut failed = total_always_failures(&assertions) > 0;
+            if !failed {
+                for (offset, tail_act) in
+                    actions[decision_step + 1..failing_step].iter().enumerate()
+                {
+                    if env.is_terminal() {
+                        break;
+                    }
+                    probe_legal.clear();
+                    env.legal_actions(&mut probe_legal);
+                    if !probe_legal.contains(tail_act) {
+                        break;
+                    }
+                    env.step(tail_act);
+                    assertions.at_step(decision_step + 2 + offset);
+                    check(&env, &mut assertions);
+                    if total_always_failures(&assertions) > 0 {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                safe_alternatives_count += 1;
+                if safe_alternative.is_none() {
+                    safe_alternative = Some(alt.clone());
+                }
+            }
+        }
+
+        if safe_alternatives_count > 0 {
+            return Some(DivergenceReport {
+                failing_step,
+                failed_assertions: base.failed_assertions,
+                critical_step: Some(decision_step),
+                recorded_action: Some(recorded.clone()),
+                safe_alternative,
+                safe_alternatives_count,
+                total_legal_actions,
+                steps_scanned,
+            });
+        }
+    }
+
+    Some(DivergenceReport {
+        failing_step,
+        failed_assertions: base.failed_assertions,
+        critical_step: None,
+        recorded_action: None,
+        safe_alternative: None,
+        safe_alternatives_count: 0,
+        total_legal_actions: 0,
+        steps_scanned,
+    })
+}

@@ -391,3 +391,77 @@ fn discovery_indexes_first_hit_and_rejects_divergent_replays() {
         assert_eq!((archive.allocate(7, seed, 1) ^ 3).count_ones(), 1);
     }
 }
+
+#[test]
+fn find_divergence_decision_locates_delayed_point_of_no_return() {
+    use play_probe_core::find_divergence_decision;
+
+    #[derive(Clone, Debug)]
+    struct DelayedTrapEnv {
+        steps: usize,
+        armed_at: Option<usize>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TrapAct {
+        Safe,
+        ArmTrap,
+    }
+
+    impl Environment for DelayedTrapEnv {
+        type Action = TrapAct;
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                steps: 0,
+                armed_at: None,
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<TrapAct>) {
+            out.push(TrapAct::Safe);
+            out.push(TrapAct::ArmTrap);
+        }
+        fn step(&mut self, action: &TrapAct) {
+            if *action == TrapAct::ArmTrap && self.armed_at.is_none() {
+                self.armed_at = Some(self.steps);
+            }
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.steps >= 10
+        }
+        fn score(&self) -> f64 {
+            0.0
+        }
+        fn state_hash(&self) -> u64 {
+            self.steps as u64
+        }
+    }
+
+    let mut check = |env: &DelayedTrapEnv, a: &mut Assertions| {
+        // Detonates 3 steps after ArmTrap regardless of subsequent Safe actions.
+        let detonated = env.armed_at.is_some_and(|t| env.steps >= t + 3);
+        a.always("no_detonation", !detonated);
+    };
+
+    // Arm at decision index 2 -> detonates on step 5 (decisions 3 and 4 cannot prevent it).
+    let failing = [
+        TrapAct::Safe,
+        TrapAct::Safe,
+        TrapAct::ArmTrap,
+        TrapAct::Safe,
+        TrapAct::Safe,
+    ];
+    let report = find_divergence_decision::<DelayedTrapEnv, _>(0, 0, &failing, 8, &mut check)
+        .expect("must localize failing trace");
+    assert_eq!(report.failing_step, 5);
+    assert_eq!(report.critical_step, Some(2));
+    assert_eq!(report.recorded_action, Some(TrapAct::ArmTrap));
+    assert_eq!(report.safe_alternative, Some(TrapAct::Safe));
+    assert_eq!(report.safe_alternatives_count, 1);
+    assert_eq!(report.total_legal_actions, 2);
+    assert_eq!(report.steps_scanned, 3);
+
+    // Passing trace returns None.
+    let passing = [TrapAct::Safe; 5];
+    assert!(find_divergence_decision::<DelayedTrapEnv, _>(0, 0, &passing, 8, &mut check).is_none());
+}

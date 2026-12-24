@@ -278,6 +278,26 @@ pub struct CorpusStats {
     pub truncated_traces: usize,
 }
 
+/// Strategy arm scheduled by the wave-level UCB1 exploration portfolio bandit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StrategyKind {
+    Sticky { hold_steps_max: usize, swarm: bool },
+    Lookahead { horizon: usize },
+}
+
+/// Cumulative discovery yield for one exploration strategy arm.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StrategyArmStats {
+    pub name: String,
+    pub kind: StrategyKind,
+    pub pulls: u64,
+    pub discoveries: u64,
+    pub milestones: u64,
+    pub guidance_gains: u64,
+    pub failures: u64,
+    pub reward_sum: f64,
+}
+
 /// Full outcome of an archive-and-branch exploration campaign.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExploreReport<A> {
@@ -293,6 +313,8 @@ pub struct ExploreReport<A> {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub corpus: CorpusStats,
+    #[serde(default)]
+    pub strategy_stats: Vec<StrategyArmStats>,
     pub assertions: Assertions,
     pub episodes: Vec<Episode<A>>,
     pub cells: Vec<ArchiveCell<A>>,
@@ -372,7 +394,9 @@ struct BranchTask<A, S> {
     hold_steps_max: usize,
     swarm_mask: u64,
     use_lookahead: bool,
+    lookahead_horizon: usize,
     target_guidance: Option<String>,
+    strategy_idx: usize,
 }
 
 struct CandidateCell<A, S> {
@@ -392,6 +416,7 @@ struct CandidateCell<A, S> {
 
 struct BranchResult<A, S> {
     parent_key: Option<CellKey>,
+    strategy_idx: usize,
     episode: Episode<A>,
     assertions: Assertions,
     candidates: Vec<CandidateCell<A, S>>,
@@ -668,7 +693,7 @@ where
     config.assert_valid();
 
     let started_at = Instant::now();
-    let hold_portfolio = build_hold_portfolio(config.max_hold_steps);
+    let mut bandit = StrategyBandit::from_config(config);
     let mut archive: BTreeMap<CellKey, ArchiveCell<E::Action>> = BTreeMap::new();
     let mut snapshots: BTreeMap<CellKey, R::Snap> = BTreeMap::new();
     let mut milestone_witnesses: BTreeMap<String, MilestoneWitness<E::Action>> = BTreeMap::new();
@@ -733,10 +758,18 @@ where
                 .wrapping_add((branch_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
                 ^ 0x517c_c1b7_2722_0a95;
             let mut plan_rng = SeedRng::new(plan_seed);
-            let hold_steps_max = hold_portfolio[plan_rng.next_usize(hold_portfolio.len())];
             let pct = usize::from(config.lookahead_percent);
             let use_lookahead = config.lookahead_samples > 0
                 && (((branch_index + 1) * pct) / 100 > (branch_index * pct) / 100);
+            let is_fresh_slot = branch_index.is_multiple_of(4);
+            let (strategy_idx, strategy_kind) = bandit.select(use_lookahead, !is_fresh_slot);
+            let (hold_steps_max, swarm_enabled, lookahead_horizon) = match strategy_kind {
+                StrategyKind::Sticky {
+                    hold_steps_max,
+                    swarm,
+                } => (hold_steps_max, swarm, config.lookahead_horizon),
+                StrategyKind::Lookahead { horizon } => (1, false, horizon),
+            };
             let target_guidance = if use_lookahead {
                 let slot_idx = lookahead_counter;
                 lookahead_counter += 1;
@@ -748,7 +781,7 @@ where
             } else {
                 None
             };
-            let swarm_mask = if !config.swarm || branch_index.is_multiple_of(4) || use_lookahead {
+            let swarm_mask = if !swarm_enabled {
                 u64::MAX
             } else {
                 Schedule {
@@ -758,7 +791,7 @@ where
                 .mask(plan_seed, 0)
             };
 
-            let parent_key = if branch_index.is_multiple_of(4) {
+            let parent_key = if is_fresh_slot {
                 None
             } else {
                 select_parent_key(
@@ -787,7 +820,9 @@ where
                         hold_steps_max,
                         swarm_mask,
                         use_lookahead,
+                        lookahead_horizon,
                         target_guidance,
+                        strategy_idx,
                     }
                 }
                 None => {
@@ -810,7 +845,9 @@ where
                         hold_steps_max,
                         swarm_mask,
                         use_lookahead,
+                        lookahead_horizon,
                         target_guidance,
+                        strategy_idx,
                     }
                 }
             };
@@ -841,7 +878,8 @@ where
             score_max = score_max.max(score);
             score_sum += score;
 
-            if !result.episode.failures.is_empty() {
+            let branch_failed = !result.episode.failures.is_empty();
+            if branch_failed {
                 failing_traces.push(result.episode.trace.clone());
                 if let Some(parent_key) = result.parent_key
                     && let Some(parent) = archive.get_mut(&parent_key)
@@ -850,25 +888,38 @@ where
                 }
             }
 
+            let mut new_milestones = 0_u64;
             for witness in result.witnesses {
-                merge_witness(&mut milestone_witnesses, witness);
-            }
-            for gw in result.guidance_witnesses {
-                merge_guidance_witness(&mut guidance_witnesses, gw);
-            }
-
-            let mut branch_discovered = false;
-            for cand in result.candidates {
-                if merge_candidate(&mut archive, &mut snapshots, cand) {
-                    branch_discovered = true;
+                if merge_witness(&mut milestone_witnesses, witness) {
+                    new_milestones += 1;
                 }
             }
-            if branch_discovered
+            let mut new_guidance = 0_u64;
+            for gw in result.guidance_witnesses {
+                if merge_guidance_witness(&mut guidance_witnesses, gw) {
+                    new_guidance += 1;
+                }
+            }
+
+            let mut new_cells = 0_u64;
+            for cand in result.candidates {
+                if merge_candidate(&mut archive, &mut snapshots, cand) {
+                    new_cells += 1;
+                }
+            }
+            if new_cells > 0
                 && let Some(parent_key) = result.parent_key
                 && let Some(parent) = archive.get_mut(&parent_key)
             {
                 parent.discoveries += 1;
             }
+            bandit.record(
+                result.strategy_idx,
+                new_cells,
+                new_milestones,
+                new_guidance,
+                branch_failed,
+            );
 
             episodes.push(result.episode);
         }
@@ -903,6 +954,7 @@ where
         lookahead_probes,
         elapsed_ms: started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         corpus: corpus_stats,
+        strategy_stats: bandit.into_stats(),
         assertions: merged_assertions,
         episodes,
         cells,
@@ -1395,7 +1447,7 @@ where
                 }
                 act
             } else {
-                let rollout_steps = config
+                let rollout_steps = task
                     .lookahead_horizon
                     .min(suffix_budget.saturating_sub(step_offset))
                     .max(1);
@@ -1513,6 +1565,7 @@ where
 
     Ok(BranchResult {
         parent_key: task.parent_key,
+        strategy_idx: task.strategy_idx,
         episode,
         assertions,
         candidates,
@@ -1732,6 +1785,135 @@ fn build_hold_portfolio(max_hold_steps: usize) -> Vec<usize> {
     }
     holds.push(max_hold_steps);
     holds
+}
+
+struct StrategyBandit {
+    arms: Vec<StrategyArmStats>,
+}
+
+impl StrategyBandit {
+    fn from_config(config: &ExploreConfig) -> Self {
+        let mut arms = Vec::new();
+        for hold in build_hold_portfolio(config.max_hold_steps) {
+            arms.push(StrategyArmStats {
+                name: format!("sticky-h{hold}"),
+                kind: StrategyKind::Sticky {
+                    hold_steps_max: hold,
+                    swarm: false,
+                },
+                pulls: 0,
+                discoveries: 0,
+                milestones: 0,
+                guidance_gains: 0,
+                failures: 0,
+                reward_sum: 0.0,
+            });
+            if config.swarm {
+                arms.push(StrategyArmStats {
+                    name: format!("sticky-h{hold}+swarm"),
+                    kind: StrategyKind::Sticky {
+                        hold_steps_max: hold,
+                        swarm: true,
+                    },
+                    pulls: 0,
+                    discoveries: 0,
+                    milestones: 0,
+                    guidance_gains: 0,
+                    failures: 0,
+                    reward_sum: 0.0,
+                });
+            }
+        }
+        if config.lookahead_samples > 0 && config.lookahead_percent > 0 {
+            let h = config.lookahead_horizon.max(1);
+            let mut horizons = if h == 1 {
+                vec![1]
+            } else {
+                vec![
+                    (h / 2).max(1),
+                    h,
+                    h.saturating_mul(2).min(config.branch_steps).max(h),
+                ]
+            };
+            horizons.sort_unstable();
+            horizons.dedup();
+            for horizon in horizons {
+                arms.push(StrategyArmStats {
+                    name: format!("lookahead-h{horizon}"),
+                    kind: StrategyKind::Lookahead { horizon },
+                    pulls: 0,
+                    discoveries: 0,
+                    milestones: 0,
+                    guidance_gains: 0,
+                    failures: 0,
+                    reward_sum: 0.0,
+                });
+            }
+        }
+        Self { arms }
+    }
+
+    fn select(&mut self, use_lookahead: bool, allow_swarm: bool) -> (usize, StrategyKind) {
+        let eligible: Vec<usize> = self
+            .arms
+            .iter()
+            .enumerate()
+            .filter(|(_, arm)| match arm.kind {
+                StrategyKind::Lookahead { .. } => use_lookahead,
+                StrategyKind::Sticky { swarm, .. } => !use_lookahead && (allow_swarm || !swarm),
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        debug_assert!(!eligible.is_empty(), "strategy bandit must have an arm");
+
+        // Cold-start round robin across untried eligible arms.
+        if let Some(&idx) = eligible.iter().find(|&&idx| self.arms[idx].pulls == 0) {
+            self.arms[idx].pulls += 1;
+            return (idx, self.arms[idx].kind);
+        }
+
+        let total_pulls: u64 = eligible.iter().map(|&idx| self.arms[idx].pulls).sum();
+        let ln_total = (total_pulls.max(1) as f64).ln();
+        let mut best_idx = eligible[0];
+        let mut best_ucb = f64::NEG_INFINITY;
+        for &idx in &eligible {
+            let arm = &self.arms[idx];
+            let n = arm.pulls as f64;
+            let ucb = (arm.reward_sum / n) + (2.0 * ln_total / n).sqrt();
+            if ucb > best_ucb {
+                best_ucb = ucb;
+                best_idx = idx;
+            }
+        }
+        self.arms[best_idx].pulls += 1;
+        (best_idx, self.arms[best_idx].kind)
+    }
+
+    fn record(
+        &mut self,
+        idx: usize,
+        new_cells: u64,
+        new_milestones: u64,
+        new_guidance: u64,
+        failed: bool,
+    ) {
+        let arm = &mut self.arms[idx];
+        arm.discoveries += new_cells;
+        arm.milestones += new_milestones;
+        arm.guidance_gains += new_guidance;
+        if failed {
+            arm.failures += 1;
+        }
+        let raw = (new_cells.min(2) as f64) * 0.25
+            + (new_milestones.min(2) as f64) * 0.45
+            + (new_guidance.min(2) as f64) * 0.35
+            + if failed { 0.75 } else { 0.0 };
+        arm.reward_sum += raw.min(1.0);
+    }
+
+    fn into_stats(self) -> Vec<StrategyArmStats> {
+        self.arms.into_iter().filter(|a| a.pulls > 0).collect()
+    }
 }
 
 fn marker_frequencies<A>(archive: &BTreeMap<CellKey, ArchiveCell<A>>) -> BTreeMap<String, usize> {
@@ -1978,7 +2160,7 @@ fn record_guidance_improvements<E: Environment>(
 fn merge_guidance_witness<A>(
     witnesses: &mut BTreeMap<String, GuidanceWitness<A>>,
     candidate: GuidanceWitness<A>,
-) {
+) -> bool {
     let replace = match witnesses.get(&candidate.name) {
         None => true,
         Some(existing) => {
@@ -2004,6 +2186,7 @@ fn merge_guidance_witness<A>(
     if replace {
         witnesses.insert(candidate.name.clone(), candidate);
     }
+    replace
 }
 
 fn record_step_witnesses<E: Environment>(
@@ -2033,7 +2216,7 @@ fn record_step_witnesses<E: Environment>(
 fn merge_witness<A>(
     witnesses: &mut BTreeMap<String, MilestoneWitness<A>>,
     candidate: MilestoneWitness<A>,
-) {
+) -> bool {
     match witnesses.get(&candidate.marker) {
         // Prefer fault-free witnesses over fault-injected ones, then shortest step.
         Some(existing)
@@ -2047,9 +2230,13 @@ fn merge_witness<A>(
                 candidate.step,
                 candidate.seed,
                 candidate.state_hash,
-            ) => {}
+            ) =>
+        {
+            false
+        }
         _ => {
             witnesses.insert(candidate.marker.clone(), candidate);
+            true
         }
     }
 }
