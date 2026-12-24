@@ -285,8 +285,18 @@ impl GuidanceStats {
     }
 }
 
+/// Per-trajectory state carried by temporal assertions (`always_within`,
+/// `never_stuck`, `never_reverts`, `always_non_decreasing`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TemporalState {
+    Liveness { pending_since: Option<usize> },
+    Latch { latched: bool },
+    Monotone { last: f64 },
+}
+
 /// Antithesis-style assertion collector for `always` invariants, `sometimes`
-/// reachability, numeric/boolean guidance, and non-failing diagnostic `event` telemetry.
+/// reachability, numeric/boolean guidance, temporal liveness, and diagnostic
+/// `event` telemetry.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Assertions {
     properties: BTreeMap<String, PropertyStats>,
@@ -296,6 +306,8 @@ pub struct Assertions {
     guidance: BTreeMap<String, GuidanceStats>,
     #[serde(skip)]
     first_hits: BTreeMap<String, usize>,
+    #[serde(skip)]
+    temporal: BTreeMap<String, TemporalState>,
     #[serde(skip)]
     step: usize,
 }
@@ -449,6 +461,122 @@ impl Assertions {
         );
     }
 
+    /// Bounded liveness invariant: once `trigger` becomes true, `resolved` must
+    /// become true within `max_steps` decision steps.
+    ///
+    /// Automatically emits adversarial `Maximize` guidance on waiting steps toward
+    /// `max_steps` so exploration actively tries to induce soft-locks and stalls.
+    pub fn always_within(&mut self, name: &str, trigger: bool, resolved: bool, max_steps: usize) {
+        let step = self.step;
+        let entry = self
+            .temporal
+            .entry(name.to_owned())
+            .or_insert(TemporalState::Liveness {
+                pending_since: None,
+            });
+        let pending_since = match entry {
+            TemporalState::Liveness { pending_since } => pending_since,
+            other => {
+                debug_assert!(
+                    false,
+                    "temporal assertion kind mismatch for {name}: {other:?}"
+                );
+                *other = TemporalState::Liveness {
+                    pending_since: None,
+                };
+                match other {
+                    TemporalState::Liveness { pending_since } => pending_since,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        if resolved {
+            *pending_since = None;
+        } else if trigger && pending_since.is_none() {
+            *pending_since = Some(step);
+        }
+        let elapsed = pending_since.map_or(0, |start| step.saturating_sub(start));
+        self.always_lte(name, elapsed as f64, max_steps as f64);
+    }
+
+    /// Continuous stall/soft-lock bound: `stuck` must not remain true for more than
+    /// `max_steps` consecutive decision steps. Equivalent to
+    /// `always_within(name, stuck, !stuck, max_steps)`.
+    pub fn never_stuck(&mut self, name: &str, stuck: bool, max_steps: usize) {
+        self.always_within(name, stuck, !stuck, max_steps);
+    }
+
+    /// One-way latch invariant: once `reached` becomes true on a trajectory, it must
+    /// never revert to `false` on any subsequent step.
+    pub fn never_reverts(&mut self, name: &str, reached: bool) {
+        let entry = self
+            .temporal
+            .entry(name.to_owned())
+            .or_insert(TemporalState::Latch { latched: false });
+        let latched = match entry {
+            TemporalState::Latch { latched } => latched,
+            other => {
+                debug_assert!(
+                    false,
+                    "temporal assertion kind mismatch for {name}: {other:?}"
+                );
+                *other = TemporalState::Latch { latched: false };
+                match other {
+                    TemporalState::Latch { latched } => latched,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        if reached {
+            *latched = true;
+            self.always(name, true);
+        } else {
+            let ok = !*latched;
+            self.always(name, ok);
+        }
+    }
+
+    /// Numeric monotonicity invariant: finite `value` must never decrease relative
+    /// to its previous checked value on the same trajectory.
+    ///
+    /// Emits adversarial `Maximize` guidance on step-to-step drop (`prev - value`)
+    /// toward `0.0` so exploration pushes toward regressions and underflows.
+    pub fn always_non_decreasing(&mut self, name: &str, value: f64) {
+        if !value.is_finite() {
+            self.always(name, false);
+            return;
+        }
+        let prev = match self.temporal.get_mut(name) {
+            Some(TemporalState::Monotone { last }) => {
+                let prev = *last;
+                *last = value;
+                Some(prev)
+            }
+            Some(other) => {
+                debug_assert!(
+                    false,
+                    "temporal assertion kind mismatch for {name}: {other:?}"
+                );
+                *other = TemporalState::Monotone { last: value };
+                None
+            }
+            None => {
+                self.temporal
+                    .insert(name.to_owned(), TemporalState::Monotone { last: value });
+                None
+            }
+        };
+        match prev {
+            Some(prev_val) => {
+                let drop = prev_val - value;
+                self.always_lte(name, drop, 0.0);
+            }
+            None => {
+                self.always(name, true);
+            }
+        }
+    }
+
     /// Record a non-failing observability event when `condition` holds.
     /// Unlike `always`/`sometimes`, events never cause `is_passing()` to fail
     /// and are surfaced for cross-run querying and failure correlation.
@@ -490,14 +618,31 @@ impl Assertions {
         &self.first_hits
     }
 
-    /// Seed reached `sometimes` milestones, observed events, and guidance records
-    /// from an archived prefix snapshot so downstream cells and correlations
-    /// preserve full trajectory history without replaying from step zero.
+    /// Current per-trajectory temporal assertion state (for snapshot preservation
+    /// and lookahead probing).
+    pub fn temporal(&self) -> &BTreeMap<String, TemporalState> {
+        &self.temporal
+    }
+
+    /// Seed temporal assertion state from an existing trajectory checkpoint.
+    pub fn restore_temporal(&mut self, temporal: &BTreeMap<String, TemporalState>) {
+        for (name, state) in temporal {
+            self.temporal
+                .entry(name.clone())
+                .or_insert_with(|| state.clone());
+        }
+    }
+
+    /// Seed reached `sometimes` milestones, observed events, guidance records,
+    /// and temporal assertion state from an archived prefix snapshot so downstream
+    /// cells and lookahead probes preserve full trajectory history without replaying
+    /// from step zero.
     pub fn restore_prefix_history(
         &mut self,
         first_hits: &BTreeMap<String, usize>,
         events: &BTreeMap<String, usize>,
         guidance: &BTreeMap<String, GuidanceStats>,
+        temporal: &BTreeMap<String, TemporalState>,
     ) {
         for (name, &step) in first_hits {
             self.first_hits.entry(name.clone()).or_insert(step);
@@ -524,6 +669,7 @@ impl Assertions {
                     ..stats.clone()
                 });
         }
+        self.restore_temporal(temporal);
     }
 
     pub fn is_passing(&self) -> bool {

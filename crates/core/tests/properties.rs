@@ -465,3 +465,74 @@ fn find_divergence_decision_locates_delayed_point_of_no_return() {
     let passing = [TrapAct::Safe; 5];
     assert!(find_divergence_decision::<DelayedTrapEnv, _>(0, 0, &passing, 8, &mut check).is_none());
 }
+
+#[hegel::test]
+fn temporal_assertions_match_reference_models(tc: TestCase) {
+    let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(24));
+    let triggers = tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len));
+    let resolves = tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len));
+    let max_steps = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
+    let vals = tc.draw(
+        gs::vecs(gs::integers::<i16>().min_value(-50).max_value(50))
+            .min_size(len)
+            .max_size(len),
+    );
+
+    let mut a = Assertions::default();
+    let mut ref_pending: Option<usize> = None;
+    let mut ref_max_elapsed = 0_usize;
+    let mut ref_liveness_ok = true;
+
+    let mut ref_latched = false;
+    let mut ref_latch_ok = true;
+
+    let mut ref_monotone_ok = true;
+
+    for step in 0..len {
+        a.at_step(step);
+        let trig = triggers[step];
+        let res = resolves[step];
+        a.always_within("liveness", trig, res, max_steps);
+        a.never_stuck("no_stall", trig, max_steps);
+        a.never_reverts("latch", trig);
+        a.always_non_decreasing("mono", f64::from(vals[step]));
+
+        if res {
+            ref_pending = None;
+        } else if trig && ref_pending.is_none() {
+            ref_pending = Some(step);
+        }
+        let elapsed = ref_pending.map_or(0, |s| step - s);
+        ref_max_elapsed = ref_max_elapsed.max(elapsed);
+        if elapsed > max_steps {
+            ref_liveness_ok = false;
+        }
+
+        if trig {
+            ref_latched = true;
+        } else if ref_latched {
+            ref_latch_ok = false;
+        }
+
+        if step > 0 && vals[step] < vals[step - 1] {
+            ref_monotone_ok = false;
+        }
+    }
+
+    assert_eq!(a.properties()["liveness"].is_satisfied(), ref_liveness_ok);
+    assert_eq!(a.guidance()["liveness"].best, ref_max_elapsed as f64);
+    assert_eq!(
+        a.guidance()["liveness"].margin_to_target(),
+        Some(ref_max_elapsed as f64 - max_steps as f64)
+    );
+    assert_eq!(a.properties()["latch"].is_satisfied(), ref_latch_ok);
+    assert_eq!(a.properties()["mono"].is_satisfied(), ref_monotone_ok);
+
+    // Non-finite values must fail always_non_decreasing cleanly.
+    let mut nan_a = Assertions::default();
+    nan_a.at_step(0);
+    nan_a.always_non_decreasing("mono", 1.0);
+    nan_a.at_step(1);
+    nan_a.always_non_decreasing("mono", f64::NAN);
+    assert!(!nan_a.properties()["mono"].is_satisfied());
+}

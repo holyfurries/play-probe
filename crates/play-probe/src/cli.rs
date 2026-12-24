@@ -69,6 +69,23 @@ pub struct Manifest {
     pub max_steps_per_episode: usize,
 }
 
+fn default_one() -> usize {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlameSummary {
+    pub failing_step: usize,
+    pub critical_step: Option<usize>,
+    #[serde(default)]
+    pub recorded_action: Option<String>,
+    #[serde(default)]
+    pub safe_alternative: Option<String>,
+    pub safe_alternatives_count: usize,
+    pub total_legal_actions: usize,
+    pub steps_scanned: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FindingSummary {
     pub seed: u64,
@@ -78,6 +95,16 @@ pub struct FindingSummary {
     pub failed_assertions: Vec<String>,
     pub final_hash: u64,
     pub trace_file: String,
+    #[serde(default = "default_one")]
+    pub occurrences: usize,
+    #[serde(default = "default_one")]
+    pub affected_seeds: usize,
+    #[serde(default)]
+    pub minimized_steps: Option<usize>,
+    #[serde(default)]
+    pub minimized_trace_file: Option<String>,
+    #[serde(default)]
+    pub blame: Option<BlameSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -714,6 +741,9 @@ enum Command {
         /// Optional trained PolicyCheckpoint JSON to evaluate instead of random exploration.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Automatically shrink and counterfactual-blame each unique finding after the run.
+        #[arg(long)]
+        triage: bool,
     },
     /// Run Antithesis-style parallel archive-and-branch exploration.
     Explore {
@@ -768,6 +798,9 @@ enum Command {
         /// Stop after corpus ingestion or the first wave that triggers an `always` failure.
         #[arg(long)]
         stop_on_fail: bool,
+        /// Automatically shrink and counterfactual-blame each unique finding after exploration.
+        #[arg(long)]
+        triage: bool,
         /// Warm-start the archive from a prior campaign directory, trace directory, or trace file (repeatable).
         #[arg(long)]
         corpus: Vec<PathBuf>,
@@ -952,6 +985,7 @@ where
             lookahead_pct,
             duration,
             stop_on_fail,
+            triage,
             corpus,
             out,
             workers,
@@ -983,9 +1017,16 @@ where
                 Err(code) => return code,
             };
             if no_snapshots {
-                execute_explore::<E, F>(&meta, &config, &corpus_traces, &out, &check)
+                execute_explore::<E, F>(&meta, &config, &corpus_traces, &out, triage, &check)
             } else {
-                execute_explore_snapshotted::<E, F>(&meta, &config, &corpus_traces, &out, &check)
+                execute_explore_snapshotted::<E, F>(
+                    &meta,
+                    &config,
+                    &corpus_traces,
+                    &out,
+                    triage,
+                    &check,
+                )
             }
         }
         other => dispatch_common::<E, F>(other, &meta, &check),
@@ -1025,6 +1066,7 @@ where
             sticky: _,
             fault_mask,
             checkpoint: Some(ckpt_path),
+            triage,
         } => {
             let raw = match fs::read_to_string(&ckpt_path) {
                 Ok(raw) => raw,
@@ -1066,7 +1108,7 @@ where
             for ep in &mut report.episodes {
                 ep.fault_mask = fault_mask;
             }
-            finalize_run::<E, F>(&meta, &config, &out, report, &check)
+            finalize_run::<E, F>(&meta, &config, &out, report, triage, &check)
         }
         other => dispatch_common::<E, F>(other, &meta, &check),
     }
@@ -1184,8 +1226,9 @@ where
             sticky,
             fault_mask,
             checkpoint: None,
+            triage,
         } => execute_run::<E, F>(
-            meta, seed, episodes, max_steps, workers, sticky, fault_mask, &out, check,
+            meta, seed, episodes, max_steps, workers, sticky, fault_mask, &out, triage, check,
         ),
         Command::Explore {
             seed,
@@ -1205,6 +1248,7 @@ where
             lookahead_pct,
             duration,
             stop_on_fail,
+            triage,
             corpus,
             out,
             workers,
@@ -1235,7 +1279,7 @@ where
                 Ok(traces) => traces,
                 Err(code) => return code,
             };
-            execute_explore::<E, F>(meta, &config, &corpus_traces, &out, check)
+            execute_explore::<E, F>(meta, &config, &corpus_traces, &out, triage, check)
         }
         Command::Replay {
             trace,
@@ -1312,6 +1356,7 @@ fn execute_run<E, F>(
     sticky: usize,
     fault_mask: u64,
     out_dir: &Path,
+    triage: bool,
     check: &F,
 ) -> i32
 where
@@ -1348,7 +1393,7 @@ where
     for ep in &mut report.episodes {
         ep.fault_mask = fault_mask;
     }
-    finalize_run::<E, F>(meta, &config, out_dir, report, check)
+    finalize_run::<E, F>(meta, &config, out_dir, report, triage, check)
 }
 
 fn collect_trace_files(path: &Path) -> Result<Vec<PathBuf>, i32> {
@@ -1436,6 +1481,7 @@ fn execute_explore<E, F>(
     config: &ExploreConfig,
     corpus: &[CorpusTrace<E::Action>],
     out_dir: &Path,
+    triage: bool,
     check: &F,
 ) -> i32
 where
@@ -1452,7 +1498,7 @@ where
                 return exit_code::REPLAY_DIVERGENCE;
             }
         };
-    finalize_explore::<E, F>(meta, config, out_dir, report, check)
+    finalize_explore::<E, F>(meta, config, out_dir, report, triage, check)
 }
 
 fn execute_explore_snapshotted<E, F>(
@@ -1460,6 +1506,7 @@ fn execute_explore_snapshotted<E, F>(
     config: &ExploreConfig,
     corpus: &[CorpusTrace<E::Action>],
     out_dir: &Path,
+    triage: bool,
     check: &F,
 ) -> i32
 where
@@ -1480,7 +1527,7 @@ where
             return exit_code::REPLAY_DIVERGENCE;
         }
     };
-    finalize_explore::<E, F>(meta, config, out_dir, report, check)
+    finalize_explore::<E, F>(meta, config, out_dir, report, triage, check)
 }
 
 struct ArtifactBundle<'a, A> {
@@ -1494,6 +1541,7 @@ struct ArtifactBundle<'a, A> {
     witnesses: Vec<WitnessSummary>,
     guidance_witnesses: BTreeMap<String, (GuidanceWitness<A>, String)>,
     exploration: Option<ExplorationSummary>,
+    triage: bool,
 }
 
 fn prepare_output_dir(out_dir: &Path, manifest: &Manifest) -> Result<(), i32> {
@@ -1523,7 +1571,8 @@ where
     E::Action: Serialize + DeserializeOwned + PartialEq,
     F: Fn(&E, &mut Assertions),
 {
-    let findings = match save_findings::<E, F>(meta, out_dir, bundle.episodes, check) {
+    let findings = match save_findings::<E, F>(meta, out_dir, bundle.episodes, bundle.triage, check)
+    {
         Ok(findings) => findings,
         Err(code) => return code,
     };
@@ -1548,6 +1597,11 @@ where
     let no_actions = count(Outcome::NoActions);
     let wins = count(Outcome::Win);
     let losses = count(Outcome::Loss);
+    let failed_episodes = bundle
+        .episodes
+        .iter()
+        .filter(|e| !e.failures.is_empty())
+        .count();
     let passed = findings.is_empty() && bundle.assertions.is_passing();
 
     let summary = Summary {
@@ -1555,7 +1609,7 @@ where
         mode: bundle.mode.to_owned(),
         passed,
         episodes_run: bundle.episodes_run,
-        failed_episodes: findings.len(),
+        failed_episodes,
         timed_out_episodes: timed_out,
         no_action_episodes: no_actions,
         wins,
@@ -1596,6 +1650,7 @@ fn finalize_run<E, F>(
     config: &CampaignConfig,
     out_dir: &Path,
     report: play_probe_core::CampaignReport<E::Action>,
+    triage: bool,
     check: &F,
 ) -> i32
 where
@@ -1635,6 +1690,7 @@ where
             witnesses,
             guidance_witnesses: BTreeMap::new(),
             exploration: None,
+            triage,
         },
         check,
     )
@@ -1645,6 +1701,7 @@ fn finalize_explore<E, F>(
     config: &ExploreConfig,
     out_dir: &Path,
     report: ExploreReport<E::Action>,
+    triage: bool,
     check: &F,
 ) -> i32
 where
@@ -1790,6 +1847,7 @@ where
             witnesses,
             guidance_witnesses: saved_guidance_witnesses,
             exploration: Some(exploration),
+            triage,
         },
         check,
     )
@@ -1799,6 +1857,7 @@ fn save_findings<E, F>(
     meta: &AdapterMeta,
     out_dir: &Path,
     episodes: &[Episode<E::Action>],
+    triage: bool,
     check: &F,
 ) -> Result<Vec<FindingSummary>, i32>
 where
@@ -1806,10 +1865,15 @@ where
     E::Action: Serialize + DeserializeOwned + PartialEq,
     F: Fn(&E, &mut Assertions),
 {
-    let mut best_by_key: BTreeMap<
-        (u64, u64, Vec<String>),
-        play_probe_core::ReplayOutcome<E::Action>,
-    > = BTreeMap::new();
+    struct Bucket<A> {
+        seed: u64,
+        fault_mask: u64,
+        outcome: play_probe_core::ReplayOutcome<A>,
+        occurrences: usize,
+        seeds: BTreeSet<u64>,
+    }
+
+    let mut by_signature: BTreeMap<Vec<String>, Bucket<E::Action>> = BTreeMap::new();
     let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
 
     for ep in episodes {
@@ -1825,34 +1889,71 @@ where
         if !outcome.failed() {
             continue;
         }
-        let key = (
+        let sig = outcome.failed_assertions.clone();
+        let step = outcome.first_failing_step.unwrap_or(outcome.trace.steps);
+        let rank = (
+            ep.fault_mask != 0,
+            ep.fault_mask.count_ones(),
+            step,
             ep.trace.seed,
             ep.fault_mask,
-            outcome.failed_assertions.clone(),
         );
-        let step = outcome.first_failing_step.unwrap_or(outcome.trace.steps);
-        let replace = match best_by_key.get(&key) {
-            None => true,
-            Some(old) => {
-                let old_step = old.first_failing_step.unwrap_or(old.trace.steps);
-                step < old_step
+        match by_signature.get_mut(&sig) {
+            None => {
+                let mut seeds = BTreeSet::new();
+                seeds.insert(ep.trace.seed);
+                by_signature.insert(
+                    sig,
+                    Bucket {
+                        seed: ep.trace.seed,
+                        fault_mask: ep.fault_mask,
+                        outcome,
+                        occurrences: 1,
+                        seeds,
+                    },
+                );
             }
-        };
-        if replace {
-            best_by_key.insert(key, outcome);
+            Some(bucket) => {
+                bucket.occurrences += 1;
+                bucket.seeds.insert(ep.trace.seed);
+                let old_step = bucket
+                    .outcome
+                    .first_failing_step
+                    .unwrap_or(bucket.outcome.trace.steps);
+                let old_rank = (
+                    bucket.fault_mask != 0,
+                    bucket.fault_mask.count_ones(),
+                    old_step,
+                    bucket.seed,
+                    bucket.fault_mask,
+                );
+                if rank < old_rank {
+                    bucket.seed = ep.trace.seed;
+                    bucket.fault_mask = ep.fault_mask;
+                    bucket.outcome = outcome;
+                }
+            }
         }
     }
 
-    let mut used_seeds: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut findings = Vec::with_capacity(best_by_key.len());
-    for ((seed, fault_mask, _), outcome) in best_by_key {
-        let occurrence = used_seeds.entry(seed).or_insert(0);
-        let trace_rel = if *occurrence == 0 {
-            format!("traces/seed-{seed}.json")
+    let mut used_slugs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut findings = Vec::with_capacity(by_signature.len());
+    for (_, bucket) in by_signature {
+        let Bucket {
+            seed,
+            fault_mask,
+            outcome,
+            occurrences,
+            seeds,
+        } = bucket;
+        let base_slug = sanitize_filename(&outcome.failed_assertions.join("-"));
+        let slug_count = used_slugs.entry(base_slug.clone()).or_insert(0);
+        let trace_rel = if *slug_count == 0 {
+            format!("traces/finding-{base_slug}.json")
         } else {
-            format!("traces/seed-{seed}-{}.json", *occurrence)
+            format!("traces/finding-{base_slug}-{}.json", *slug_count)
         };
-        *occurrence += 1;
+        *slug_count += 1;
 
         let trace_path = out_dir.join(&trace_rel);
         let saved = SavedTrace {
@@ -1865,7 +1966,7 @@ where
             first_failing_step: outcome.first_failing_step,
             failed_assertions: outcome.failed_assertions.clone(),
             final_hash: outcome.final_hash,
-            actions: outcome.trace.actions,
+            actions: outcome.trace.actions.clone(),
         };
         if let Err(err) = write_json(&trace_path, &saved) {
             eprintln!(
@@ -1874,6 +1975,76 @@ where
             );
             return Err(exit_code::RUNNER_ERROR);
         }
+
+        let mut minimized_steps = None;
+        let mut minimized_trace_file = None;
+        let mut blame = None;
+        if triage {
+            let mut blame_actions = outcome.trace.actions.clone();
+            if let Some(shrunk) = minimize_failure(&outcome.trace, 64, |candidate| {
+                let res =
+                    replay_checked_with_faults::<E, _>(seed, fault_mask, candidate, &mut check_mut);
+                (res.illegal_action_at_step.is_none()
+                    && res.failed_assertions == outcome.failed_assertions)
+                    .then_some(res.trace)
+            }) && shrunk.steps < outcome.trace.steps
+            {
+                let min_outcome = replay_checked_with_faults::<E, _>(
+                    seed,
+                    fault_mask,
+                    &shrunk.actions,
+                    &mut check_mut,
+                );
+                let min_path = minimized_path(&trace_path);
+                let min_rel = format!(
+                    "traces/{}",
+                    min_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("finding.minimized.json")
+                );
+                let min_saved = SavedTrace {
+                    schema_version: SCHEMA_VERSION,
+                    game_name: meta.game_name.clone(),
+                    game_version: meta.game_version.clone(),
+                    adapter_version: meta.adapter_version.clone(),
+                    seed,
+                    fault_mask,
+                    first_failing_step: min_outcome.first_failing_step,
+                    failed_assertions: min_outcome.failed_assertions,
+                    final_hash: min_outcome.final_hash,
+                    actions: min_outcome.trace.actions.clone(),
+                };
+                if let Err(err) = write_json(&min_path, &min_saved) {
+                    eprintln!(
+                        "runner error: failed to write {}: {err}",
+                        min_path.display()
+                    );
+                    return Err(exit_code::RUNNER_ERROR);
+                }
+                minimized_steps = Some(min_outcome.trace.steps);
+                minimized_trace_file = Some(min_rel);
+                blame_actions = min_outcome.trace.actions;
+            }
+            if let Some(div) = find_divergence_decision::<E, _>(
+                seed,
+                fault_mask,
+                &blame_actions,
+                16,
+                &mut check_mut,
+            ) {
+                blame = Some(BlameSummary {
+                    failing_step: div.failing_step,
+                    critical_step: div.critical_step,
+                    recorded_action: div.recorded_action.map(|a| format!("{a:?}")),
+                    safe_alternative: div.safe_alternative.map(|a| format!("{a:?}")),
+                    safe_alternatives_count: div.safe_alternatives_count,
+                    total_legal_actions: div.total_legal_actions,
+                    steps_scanned: div.steps_scanned,
+                });
+            }
+        }
+
         findings.push(FindingSummary {
             seed,
             fault_mask,
@@ -1881,6 +2052,11 @@ where
             failed_assertions: outcome.failed_assertions,
             final_hash: outcome.final_hash,
             trace_file: trace_rel,
+            occurrences,
+            affected_seeds: seeds.len(),
+            minimized_steps,
+            minimized_trace_file,
+            blame,
         });
     }
     Ok(findings)
@@ -2331,14 +2507,38 @@ fn print_run_result(
     if let Some(first) = findings.first() {
         let trace_path = out_dir.join(&first.trace_file);
         eprintln!(
-            "FAIL: {} (seed {}, faults {:#x}, first failing step {}, {} unique finding(s) across {} run(s))",
+            "FAIL: {} (seed {}, faults {:#x}, first failing step {}, {} hit(s) across {} seed(s), {} unique bug(s) in {} run(s))",
             first.failed_assertions.join(", "),
             first.seed,
             first.fault_mask,
             first.first_failing_step,
+            first.occurrences,
+            first.affected_seeds,
             findings.len(),
             episodes_run,
         );
+        if let (Some(min_steps), Some(min_rel)) =
+            (first.minimized_steps, first.minimized_trace_file.as_deref())
+        {
+            eprintln!(
+                "Minimized: {} -> {} steps ({})",
+                first.first_failing_step,
+                min_steps,
+                out_dir.join(min_rel).display()
+            );
+        }
+        if let Some(ref b) = first.blame
+            && let Some(step) = b.critical_step
+        {
+            let lead = b.failing_step.saturating_sub(step + 1);
+            eprintln!(
+                "Blame: point of no return at step {step} ({lead} step(s) before failure): recorded {} vs safe {} ({}/{})",
+                b.recorded_action.as_deref().unwrap_or("?"),
+                b.safe_alternative.as_deref().unwrap_or("?"),
+                b.safe_alternatives_count,
+                b.total_legal_actions
+            );
+        }
         if let Some(corr) = correlations.first()
             && !corr.clues.is_empty()
         {

@@ -191,6 +191,7 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
             "3",
             "--lookahead-pct",
             "50",
+            "--triage",
             "--out",
             out_str,
         ]
@@ -204,6 +205,10 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
             a.event("at_door_edge", room.player_x == 2);
             a.maximize("max_x", f64::from(room.player_x));
             a.always_lte("x_under_limit", f64::from(room.player_x), 10.0);
+            a.sometimes_all(
+                "impossible_combo",
+                &[("reached_x2", room.player_x == 2), ("never_true", false)],
+            );
         },
     );
     assert_eq!(code, exit_code::ASSERTION_FAILED);
@@ -220,6 +225,10 @@ fn dashboard_renders_explore_frontier_witnesses_and_query_filter() {
     );
     assert!(overview.body.contains("guidance-max_x.json"));
     assert!(overview.body.contains("x_under_limit"));
+    assert!(overview.body.contains("near-miss 1.00/2.00"));
+    assert!(overview.body.contains("guidance-impossible_combo.json"));
+    assert!(overview.body.contains("Blame (Point of No Return)"));
+    assert!(overview.body.contains("runs /"));
     assert!(overview.body.contains("Observability Events"));
     assert!(overview.body.contains("Failure-Cause Correlation Clues"));
     assert!(overview.body.contains("at_door_edge"));

@@ -9,9 +9,10 @@ pub use play_probe_policies as policies;
 pub use play_probe_core::{
     AbComparison, Assertions, CampaignConfig, CampaignReport, DivergenceReport, Environment,
     Episode, EventStats, GuidanceDirection, GuidanceStats, Outcome, PairedScores, Policy,
-    PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Snapshot, Trace, compare_campaigns,
-    find_divergence_decision, minimize_failure, replay_checked, replay_checked_with_faults,
-    replay_trace, run_campaign, run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
+    PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Snapshot, TemporalState, Trace,
+    compare_campaigns, find_divergence_decision, minimize_failure, replay_checked,
+    replay_checked_with_faults, replay_trace, run_campaign, run_campaign_parallel,
+    run_campaign_parallel_with, shrink_trace,
 };
 pub use play_probe_policies::explore::{
     ArchiveCell, CellKey, CorpusStats, CorpusTrace, ExploreConfig, ExploreError, ExploreReport,

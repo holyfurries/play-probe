@@ -729,6 +729,9 @@ fn explore_lookahead_matches_across_snapshots_and_workers(tc: TestCase) {
         a.sometimes_gte("high_value", f64::from(env.value), f64::from(env.target));
         a.maximize("peak_value", f64::from(env.value));
         a.minimize("dist_to_target", f64::from((env.value - env.target).abs()));
+        a.never_stuck("negative_stall", env.value < 0, 3);
+        a.never_reverts("stayed_non_negative", env.value >= 2);
+        a.always_non_decreasing("steps_monotonic", env.steps as f64);
     };
 
     let prefix = explore::<BranchEnv, _>(&base, check).unwrap();

@@ -15,7 +15,7 @@ use std::time::Instant;
 use play_probe_core::swarm::{Mix, Schedule};
 use play_probe_core::{
     Assertions, Environment, Episode, GuidanceDirection, GuidanceStats, Outcome, Policy,
-    PropertyKind, SeedRng, Snapshot, Trace,
+    PropertyKind, SeedRng, Snapshot, TemporalState, Trace,
 };
 use serde::{Deserialize, Serialize};
 
@@ -223,6 +223,8 @@ pub struct ArchiveCell<A> {
     pub events: BTreeMap<String, usize>,
     #[serde(default)]
     pub guidance: BTreeMap<String, GuidanceStats>,
+    #[serde(default)]
+    pub temporal: BTreeMap<String, TemporalState>,
     pub actions: Vec<A>,
     pub visits: u64,
     pub selections: u64,
@@ -390,6 +392,7 @@ struct BranchTask<A, S> {
     prefix_first_hits: BTreeMap<String, usize>,
     prefix_events: BTreeMap<String, usize>,
     prefix_guidance: BTreeMap<String, GuidanceStats>,
+    prefix_temporal: BTreeMap<String, TemporalState>,
     prefix_snapshot: Option<S>,
     hold_steps_max: usize,
     swarm_mask: u64,
@@ -410,6 +413,7 @@ struct CandidateCell<A, S> {
     first_hits: BTreeMap<String, usize>,
     events: BTreeMap<String, usize>,
     guidance: BTreeMap<String, GuidanceStats>,
+    temporal: BTreeMap<String, TemporalState>,
     actions: Vec<A>,
     snapshot: Option<S>,
 }
@@ -816,6 +820,7 @@ where
                         prefix_first_hits: cell.first_hits.clone(),
                         prefix_events: cell.events.clone(),
                         prefix_guidance: cell.guidance.clone(),
+                        prefix_temporal: cell.temporal.clone(),
                         prefix_snapshot: snapshots.get(&key).cloned(),
                         hold_steps_max,
                         swarm_mask,
@@ -841,6 +846,7 @@ where
                         prefix_first_hits: BTreeMap::new(),
                         prefix_events: BTreeMap::new(),
                         prefix_guidance: BTreeMap::new(),
+                        prefix_temporal: BTreeMap::new(),
                         prefix_snapshot: None,
                         hold_steps_max,
                         swarm_mask,
@@ -1315,6 +1321,7 @@ where
             &task.prefix_first_hits,
             &task.prefix_events,
             &task.prefix_guidance,
+            &task.prefix_temporal,
         );
         assertions.at_step(actions.len());
         (env, 0_u64, true)
@@ -1656,6 +1663,7 @@ where
     for &cand_idx in &indices[..sample_count] {
         let action = &menu[cand_idx];
         let mut probe_assertions = Assertions::default();
+        probe_assertions.restore_temporal(assertions.temporal());
         let mut steps_taken = 0_usize;
         let mut hit_always_failure = false;
 
@@ -2113,6 +2121,7 @@ fn build_candidate<E: Environment, R: RewindOps<E>>(
         first_hits: assertions.first_hits().clone(),
         events,
         guidance: assertions.guidance().clone(),
+        temporal: assertions.temporal().clone(),
         actions: actions.to_vec(),
         snapshot: rewind.capture(env),
     }
@@ -2264,6 +2273,7 @@ fn merge_candidate<A, S>(
             existing.first_hits = cand.first_hits;
             existing.events = cand.events;
             existing.guidance = cand.guidance;
+            existing.temporal = cand.temporal;
             existing.actions = cand.actions;
             if let Some(snap) = cand.snapshot {
                 snapshots.insert(cand.key, snap);
@@ -2292,6 +2302,7 @@ fn merge_candidate<A, S>(
             first_hits: cand.first_hits,
             events: cand.events,
             guidance: cand.guidance,
+            temporal: cand.temporal,
             actions: cand.actions,
             visits: 1,
             selections: 0,
@@ -2455,6 +2466,7 @@ mod tests {
             first_hits: BTreeMap::new(),
             events: BTreeMap::new(),
             guidance: BTreeMap::new(),
+            temporal: BTreeMap::new(),
             actions: vec![0; 10],
             visits: 1,
             selections: 0,

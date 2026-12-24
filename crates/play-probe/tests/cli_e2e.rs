@@ -779,3 +779,55 @@ fn blame_and_diff_regression_gate_catch_always_sometimes_and_margin_regressions(
     let _ = fs::remove_dir_all(&broken_dir);
     let _ = fs::remove_dir_all(&fixed_dir);
 }
+
+#[test]
+fn triage_buckets_findings_minimizes_and_records_blame() {
+    let out_dir = temp_out_dir("triage");
+
+    let code = run_snapshot_cli_from::<BevyEnv<DoorGame<false>>, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "6",
+            "--max-steps",
+            "20",
+            "--branches",
+            "48",
+            "--branch-steps",
+            "10",
+            "--wave-size",
+            "8",
+            "--triage",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ]),
+        meta(),
+        |env, a| env.check(a),
+    );
+    assert_eq!(code, exit_code::ASSERTION_FAILED);
+
+    let summary: Summary =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("summary.json")).unwrap()).unwrap();
+    // Multiple failing seeds share one bug signature -> deduplicated into 1 finding bucket.
+    assert_eq!(summary.findings.len(), 1);
+    let finding = &summary.findings[0];
+    assert!(finding.occurrences >= 2);
+    assert!(finding.affected_seeds >= 2);
+    assert!(finding.trace_file.starts_with("traces/finding-"));
+    assert!(out_dir.join(&finding.trace_file).is_file());
+    assert!(summary.failed_episodes >= finding.occurrences);
+
+    let blame = finding
+        .blame
+        .as_ref()
+        .expect("--triage must attach blame summary");
+    assert!(blame.critical_step.is_some());
+    assert!(blame.recorded_action.is_some());
+    assert!(blame.safe_alternative.is_some());
+    assert!(blame.safe_alternatives_count > 0);
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

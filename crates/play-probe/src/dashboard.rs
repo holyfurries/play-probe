@@ -15,7 +15,8 @@ use rstml_ssr::{TrustedHtml, html};
 use serde_json::Value;
 
 use crate::cli::{
-    EpisodeSummary, FaultFilter, Manifest, QueryFilter, SavedTrace, Summary, WitnessSummary,
+    EpisodeSummary, FaultFilter, GuidanceSummary, Manifest, QueryFilter, SavedTrace, Summary,
+    WitnessSummary,
 };
 
 /// HTTP response produced by [`handle_request`].
@@ -312,8 +313,13 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
         .iter()
         .map(|w| (w.marker.as_str(), w))
         .collect();
+    let guidance_by_name: BTreeMap<&str, &GuidanceSummary> = summary
+        .guidance
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
 
-    // 1. Properties table (always + sometimes, with witness links)
+    // 1. Properties table (always + sometimes, with witness and near-miss links)
     let prop_rows: Vec<_> = summary
         .properties
         .iter()
@@ -342,6 +348,26 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                     format!("seed {} @ step {}", w.seed, w.step)
                 };
                 html! { <a href={href}>{label}</a> }
+            } else if p.kind == PropertyKind::Sometimes
+                && !p.satisfied
+                && let Some(g) = guidance_by_name.get(p.name.as_str())
+            {
+                let progress = match g.target {
+                    Some(t) => format!("near-miss {:.2}/{:.2}", g.best, t),
+                    None => format!("near-miss {:.2}", g.best),
+                };
+                match (&g.trace_file, g.best_seed, g.best_step) {
+                    (Some(tf), Some(seed), Some(step)) => {
+                        let href = trace_href(tf);
+                        let label = format!("seed {seed} @ step {step}");
+                        html! { <span>{progress} " (" <a href={href}>{label}</a> ")"</span> }
+                    }
+                    (None, Some(seed), Some(step)) => {
+                        let label = format!("{progress} (seed {seed} @ step {step})");
+                        html! { {label} }
+                    }
+                    _ => html! { {progress} },
+                }
             } else {
                 html! { "—" }
             };
@@ -827,12 +853,40 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                 } else {
                     format!("{:#x}", f.fault_mask)
                 };
+                let hits_str = format!("{} runs / {} seeds", f.occurrences, f.affected_seeds);
+                let min_cell = match (f.minimized_steps, f.minimized_trace_file.as_deref()) {
+                    (Some(steps), Some(tf)) => {
+                        let min_href = trace_href(tf);
+                        let label = format!("{steps} steps");
+                        html! { <a href={min_href}>{label}</a> }
+                    }
+                    _ => html! { "—" },
+                };
+                let blame_text = match &f.blame {
+                    Some(b) => match b.critical_step {
+                        Some(step) => {
+                            let lead = b.failing_step.saturating_sub(step + 1);
+                            format!(
+                                "step {step} (-{lead}): {} vs {} ({}/{})",
+                                b.recorded_action.as_deref().unwrap_or("?"),
+                                b.safe_alternative.as_deref().unwrap_or("?"),
+                                b.safe_alternatives_count,
+                                b.total_legal_actions
+                            )
+                        }
+                        None => format!("unavoidable (scanned {})", b.steps_scanned),
+                    },
+                    None => "—".to_owned(),
+                };
                 html! {
                     <tr>
+                        <td><code>{assertions_text}</code></td>
+                        <td>{hits_str}</td>
                         <td>{f.seed}</td>
                         <td><code>{faults_str}</code></td>
                         <td>{f.first_failing_step}</td>
-                        <td><code>{assertions_text}</code></td>
+                        <td>{min_cell}</td>
+                        <td><code>{blame_text}</code></td>
                         <td><code>{replay_cmd}</code></td>
                         <td><a href={href}>"Inspect"</a></td>
                     </tr>
@@ -843,10 +897,13 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
             <table>
                 <thead>
                     <tr>
+                        <th>"Failed Assertions"</th>
+                        <th>"Hits"</th>
                         <th>"Seed"</th>
                         <th>"Faults"</th>
-                        <th>"First Failing Step"</th>
-                        <th>"Failed Assertions"</th>
+                        <th>"Step"</th>
+                        <th>"Minimized"</th>
+                        <th>"Blame (Point of No Return)"</th>
                         <th>"Replay Command"</th>
                         <th>"Trace"</th>
                     </tr>
