@@ -220,6 +220,8 @@ pub struct ArchiveCell<A> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
+    #[serde(default)]
+    pub action_cost: u64,
     pub score: f64,
     pub state_hash: u64,
     pub reached: Vec<String>,
@@ -262,6 +264,8 @@ pub struct MilestoneWitness<A> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
+    #[serde(default)]
+    pub action_cost: u64,
     pub score: f64,
     pub state_hash: u64,
     pub actions: Vec<A>,
@@ -289,6 +293,8 @@ pub struct GuidanceWitness<A> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
+    #[serde(default)]
+    pub action_cost: u64,
     pub score: f64,
     pub state_hash: u64,
     pub actions: Vec<A>,
@@ -434,6 +440,7 @@ struct BranchTask<A, S> {
     nemesis_inject: Option<(usize, u64)>,
     parent_key: Option<CellKey>,
     prefix_actions: Vec<A>,
+    prefix_action_cost: u64,
     prefix_hash: u64,
     prefix_first_hits: BTreeMap<String, usize>,
     prefix_events: BTreeMap<String, usize>,
@@ -454,6 +461,7 @@ struct CandidateCell<A, S> {
     fault_mask: u64,
     fault_schedule: Vec<FaultChange>,
     step: usize,
+    action_cost: u64,
     score: f64,
     state_hash: u64,
     reached: Vec<String>,
@@ -898,6 +906,7 @@ where
                         nemesis_inject,
                         parent_key: Some(key),
                         prefix_actions: cell.actions.clone(),
+                        prefix_action_cost: cell.action_cost,
                         prefix_hash: cell.state_hash,
                         prefix_first_hits: cell.first_hits.clone(),
                         prefix_events: cell.events.clone(),
@@ -926,6 +935,7 @@ where
                         nemesis_inject: None,
                         parent_key: None,
                         prefix_actions: Vec::new(),
+                        prefix_action_cost: 0,
                         prefix_hash: 0,
                         prefix_first_hits: BTreeMap::new(),
                         prefix_events: BTreeMap::new(),
@@ -1125,6 +1135,7 @@ where
             trace.fault_mask,
             &[],
             0,
+            0,
             &actions,
             &assertions,
             &mut witnesses,
@@ -1134,6 +1145,7 @@ where
             trace.seed,
             trace.fault_mask,
             &[],
+            0,
             0,
             &actions,
             &assertions,
@@ -1146,6 +1158,7 @@ where
         let mut last_archived_step = None;
         let mut applied_schedule: Vec<FaultChange> = Vec::new();
         let mut active_fault_mask = trace.fault_mask;
+        let mut total_action_cost = 0_u64;
 
         for action in trace.actions.iter().take(config.max_steps_per_episode) {
             if env.is_terminal() {
@@ -1169,6 +1182,8 @@ where
                 truncated = true;
                 break;
             }
+            total_action_cost =
+                total_action_cost.saturating_add(u64::from(env.action_cost(action)));
             env.step(action);
             actions.push(action.clone());
             stats.steps_replayed += 1;
@@ -1185,6 +1200,7 @@ where
                     trace.fault_mask,
                     &applied_schedule,
                     step,
+                    total_action_cost,
                     &actions,
                     &assertions,
                     &mut witnesses,
@@ -1197,6 +1213,7 @@ where
                 trace.fault_mask,
                 &applied_schedule,
                 step,
+                total_action_cost,
                 &actions,
                 &assertions,
                 &mut prev_guidance_best,
@@ -1216,6 +1233,7 @@ where
                     trace.fault_mask,
                     active_fault_mask,
                     &applied_schedule,
+                    total_action_cost,
                     &actions,
                     &assertions,
                     rewind,
@@ -1246,6 +1264,7 @@ where
                 trace.fault_mask,
                 active_fault_mask,
                 &applied_schedule,
+                total_action_cost,
                 &actions,
                 &assertions,
                 rewind,
@@ -1451,6 +1470,7 @@ where
                 task.fault_mask,
                 &[],
                 0,
+                0,
                 &actions,
                 &assertions,
                 &mut witnesses,
@@ -1460,6 +1480,7 @@ where
                 task.seed,
                 task.fault_mask,
                 &[],
+                0,
                 0,
                 &actions,
                 &assertions,
@@ -1525,6 +1546,7 @@ where
     let mut active_fault_mask = fault_schedule
         .last()
         .map_or(task.fault_mask, |change| change.fault_mask);
+    let mut total_action_cost = task.prefix_action_cost;
     let mut nemesis_injections = 0_u64;
     let remaining_episode = config.max_steps_per_episode.saturating_sub(actions.len());
     let suffix_budget = config.branch_steps.min(remaining_episode);
@@ -1619,6 +1641,7 @@ where
             menu[idx].clone()
         };
 
+        total_action_cost = total_action_cost.saturating_add(u64::from(env.action_cost(&chosen)));
         env.step(&chosen);
         actions.push(chosen);
         new_steps += 1;
@@ -1635,6 +1658,7 @@ where
                 task.fault_mask,
                 &fault_schedule,
                 step,
+                total_action_cost,
                 &actions,
                 &assertions,
                 &mut witnesses,
@@ -1647,6 +1671,7 @@ where
             task.fault_mask,
             &fault_schedule,
             step,
+            total_action_cost,
             &actions,
             &assertions,
             &mut prev_guidance_best,
@@ -1670,6 +1695,7 @@ where
                 task.fault_mask,
                 active_fault_mask,
                 &fault_schedule,
+                total_action_cost,
                 &actions,
                 &assertions,
                 rewind,
@@ -1691,6 +1717,7 @@ where
             task.fault_mask,
             active_fault_mask,
             &fault_schedule,
+            total_action_cost,
             &actions,
             &assertions,
             rewind,
@@ -1734,6 +1761,7 @@ struct ProbeRank {
     primary_best_delta: f64,
     primary_latest_delta: f64,
     score_delta: f64,
+    action_cost: u32,
 }
 
 impl ProbeRank {
@@ -1749,6 +1777,8 @@ impl ProbeRank {
                     .total_cmp(&other.primary_latest_delta)
             })
             .then_with(|| self.score_delta.total_cmp(&other.score_delta))
+            // Occam's Razor: prefer lower-effort actions whenever outcomes tie.
+            .then_with(|| other.action_cost.cmp(&self.action_cost))
     }
 }
 
@@ -1784,7 +1814,50 @@ where
 
     let mut indices: Vec<usize> = (0..menu.len()).collect();
     let sample_count = lookahead_samples.min(indices.len()).max(1);
-    for i in 0..sample_count {
+    let first_cost = env.action_cost(&menu[0]);
+    let has_cost_gradient = menu.iter().any(|a| env.action_cost(a) != first_cost);
+    let shuffle_start = if has_cost_gradient {
+        // Always include the cheapest legal action (e.g. `Idle`) so parsimony tie-breaks
+        // can choose it when higher-effort actions yield no gain, plus one low-cost
+        // non-idle objective candidate when available.
+        if let Some(min_pos) =
+            (0..indices.len()).min_by_key(|&i| env.action_cost(&menu[indices[i]]))
+        {
+            indices.swap(0, min_pos);
+        }
+        let min_cost = env.action_cost(&menu[indices[0]]);
+        if sample_count >= 2 && indices.len() > 2 {
+            let next_min_cost = indices[1..]
+                .iter()
+                .map(|&idx| env.action_cost(&menu[idx]))
+                .min()
+                .unwrap_or(min_cost);
+            let max_cost = indices[1..]
+                .iter()
+                .map(|&idx| env.action_cost(&menu[idx]))
+                .max()
+                .unwrap_or(min_cost);
+            if next_min_cost < max_cost {
+                let tier_positions: Vec<usize> = (1..indices.len())
+                    .filter(|&pos| env.action_cost(&menu[indices[pos]]) == next_min_cost)
+                    .collect();
+                if !tier_positions.is_empty() {
+                    let pick = tier_positions[rng.next_usize(tier_positions.len())];
+                    indices.swap(1, pick);
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            }
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    for i in shuffle_start..sample_count {
         let j = i + rng.next_usize(indices.len() - i);
         indices.swap(i, j);
     }
@@ -1803,6 +1876,7 @@ where
 
     for &cand_idx in &indices[..sample_count] {
         let action = &menu[cand_idx];
+        let action_cost = env.action_cost(action);
         let mut probe_assertions = Assertions::default();
         probe_assertions.restore_temporal(assertions.temporal());
         let mut steps_taken = 0_usize;
@@ -1871,6 +1945,7 @@ where
             primary_best_delta,
             primary_latest_delta,
             score_delta,
+            action_cost,
         };
         if best_rank.is_none_or(|cur| rank.cmp_total(&cur) == std::cmp::Ordering::Greater) {
             best_rank = Some(rank);
@@ -2258,6 +2333,7 @@ fn build_candidate<E: Environment, R: RewindOps<E>>(
     fault_mask: u64,
     active_fault_mask: u64,
     fault_schedule: &[FaultChange],
+    action_cost: u64,
     actions: &[E::Action],
     assertions: &Assertions,
     rewind: &R,
@@ -2282,6 +2358,7 @@ fn build_candidate<E: Environment, R: RewindOps<E>>(
         fault_mask,
         fault_schedule: fault_schedule.to_vec(),
         step: actions.len(),
+        action_cost,
         score: env.score(),
         state_hash: env.state_hash(),
         reached,
@@ -2301,6 +2378,7 @@ fn record_guidance_improvements<E: Environment>(
     fault_mask: u64,
     fault_schedule: &[FaultChange],
     step: usize,
+    action_cost: u64,
     actions: &[E::Action],
     assertions: &Assertions,
     prev_best: &mut BTreeMap<String, f64>,
@@ -2325,6 +2403,7 @@ fn record_guidance_improvements<E: Environment>(
                     fault_mask,
                     fault_schedule: fault_schedule.to_vec(),
                     step,
+                    action_cost,
                     score: env.score(),
                     state_hash: env.state_hash(),
                     actions: actions.to_vec(),
@@ -2350,11 +2429,13 @@ fn merge_guidance_witness<A>(
                 (
                     candidate.effective_fault_mask() != 0,
                     candidate.step,
+                    candidate.action_cost,
                     candidate.seed,
                     candidate.state_hash,
                 ) < (
                     existing.effective_fault_mask() != 0,
                     existing.step,
+                    existing.action_cost,
                     existing.seed,
                     existing.state_hash,
                 )
@@ -2374,6 +2455,7 @@ fn record_step_witnesses<E: Environment>(
     fault_mask: u64,
     fault_schedule: &[FaultChange],
     step: usize,
+    action_cost: u64,
     actions: &[E::Action],
     assertions: &Assertions,
     out: &mut Vec<MilestoneWitness<E::Action>>,
@@ -2386,6 +2468,7 @@ fn record_step_witnesses<E: Environment>(
                 fault_mask,
                 fault_schedule: fault_schedule.to_vec(),
                 step,
+                action_cost,
                 score: env.score(),
                 state_hash: env.state_hash(),
                 actions: actions.to_vec(),
@@ -2399,16 +2482,18 @@ fn merge_witness<A>(
     candidate: MilestoneWitness<A>,
 ) -> bool {
     match witnesses.get(&candidate.marker) {
-        // Prefer fault-free witnesses over fault-injected ones, then shortest step.
+        // Prefer fault-free witnesses, then shortest step, then lowest action effort.
         Some(existing)
             if (
                 existing.effective_fault_mask() != 0,
                 existing.step,
+                existing.action_cost,
                 existing.seed,
                 existing.state_hash,
             ) <= (
                 candidate.effective_fault_mask() != 0,
                 candidate.step,
+                candidate.action_cost,
                 candidate.seed,
                 candidate.state_hash,
             ) =>
@@ -2440,6 +2525,7 @@ fn merge_candidate<A, S>(
             existing.fault_mask = cand.fault_mask;
             existing.fault_schedule = cand.fault_schedule;
             existing.step = cand.step;
+            existing.action_cost = cand.action_cost;
             existing.score = cand.score;
             existing.state_hash = cand.state_hash;
             existing.reached = cand.reached;
@@ -2470,6 +2556,7 @@ fn merge_candidate<A, S>(
             fault_mask: cand.fault_mask,
             fault_schedule: cand.fault_schedule,
             step: cand.step,
+            action_cost: cand.action_cost,
             score: cand.score,
             state_hash: cand.state_hash,
             reached: cand.reached,
@@ -2532,8 +2619,13 @@ fn is_better_witness<A, S>(cand: &CandidateCell<A, S>, existing: &ArchiveCell<A>
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => {
-            (cand.step, cand.seed, cand.state_hash)
-                < (existing.step, existing.seed, existing.state_hash)
+            (cand.step, cand.action_cost, cand.seed, cand.state_hash)
+                < (
+                    existing.step,
+                    existing.action_cost,
+                    existing.seed,
+                    existing.state_hash,
+                )
         }
     }
 }
@@ -2635,6 +2727,7 @@ mod tests {
             fault_mask: 0,
             fault_schedule: Vec::new(),
             step: 10,
+            action_cost: 0,
             score,
             state_hash: id,
             reached: reached_vec,

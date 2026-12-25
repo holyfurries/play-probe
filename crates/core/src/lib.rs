@@ -125,6 +125,12 @@ pub trait Environment: Sized {
     fn action_family(&self, _action: &Self::Action) -> u64 {
         0
     }
+    /// Optional parsimony / effort cost for `action` (`0` = simplest / idle).
+    /// Exploration lookahead, witness selection, and action simplification prefer
+    /// lower-cost actions whenever outcomes tie.
+    fn action_cost(&self, _action: &Self::Action) -> u32 {
+        0
+    }
 }
 
 /// Optional fast in-memory state snapshot/restore for environments where
@@ -1644,6 +1650,10 @@ fn trim_schedule(schedule: &[FaultChange], max_steps: usize) -> Vec<FaultChange>
         .collect()
 }
 
+fn canonical_action_index<E: Environment>(env: &E, legal: &[E::Action]) -> Option<usize> {
+    (0..legal.len()).min_by_key(|&i| env.action_cost(&legal[i]))
+}
+
 fn compute_canonical_flags<E: Environment>(
     env: &mut E,
     seed: u64,
@@ -1664,7 +1674,8 @@ where
         }
         legal.clear();
         env.legal_actions(&mut legal);
-        flags.push(legal.first().is_some_and(|first| first == act));
+        let canonical = canonical_action_index(env, &legal).map(|i| &legal[i]);
+        flags.push(canonical.is_some_and(|first| first == act));
         if !legal.contains(act) {
             break;
         }
@@ -1902,7 +1913,7 @@ where
         legal.clear();
         env.legal_actions(&mut legal);
         let chosen = if (start..end).contains(&idx) {
-            let first = legal.first()?.clone();
+            let first = legal[canonical_action_index(env, &legal)?].clone();
             if &first != recorded {
                 replaced_any = true;
             }

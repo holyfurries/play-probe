@@ -121,6 +121,12 @@ pub trait BevyGame: Sized {
     fn action_family(&self, _world: &World, _action: &Self::Action) -> u64 {
         0
     }
+
+    /// Optional parsimony / effort cost for `action` (`0` = simplest / idle).
+    /// Lookahead, witness selection, and shrinking prefer lower-cost actions on ties.
+    fn action_cost(&self, _world: &World, _action: &Self::Action) -> u32 {
+        0
+    }
 }
 
 /// [`Environment`] adapter that owns a single headless Bevy [`App`] and its
@@ -225,6 +231,10 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
 
     fn action_family(&self, action: &Self::Action) -> u64 {
         self.game.action_family(self.app.world(), action)
+    }
+
+    fn action_cost(&self, action: &Self::Action) -> u32 {
+        self.game.action_cost(self.app.world(), action)
     }
 }
 

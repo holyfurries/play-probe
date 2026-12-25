@@ -158,6 +158,9 @@ impl<E: Families> Environment for Swarm<E> {
     fn action_family(&self, action: &Self::Action) -> u64 {
         self.inner.families(action)
     }
+    fn action_cost(&self, action: &Self::Action) -> u32 {
+        self.inner.action_cost(action)
+    }
 }
 
 /// Adapt a menu-based policy written for the original environment. Use search

@@ -1337,3 +1337,131 @@ fn dynamic_nemesis_faults_replay_and_match_across_snapshots_and_workers() {
     assert_eq!(replayed.failed_assertions, vec!["no_late_crash".to_owned()]);
     assert_eq!(replayed.final_hash, failing_ep.final_hash);
 }
+
+#[test]
+fn lookahead_and_witnesses_prefer_parsimonious_actions_when_outcomes_tie() {
+    use play_probe_core::{Assertions, Snapshot};
+    use play_probe_policies::explore::{ExploreConfig, explore, explore_snapshotted};
+
+    #[derive(Clone, Debug)]
+    struct CalmRoomEnv {
+        steps: usize,
+        enemy_alive: bool,
+        door_entered: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Idle,
+        WalkDoor,
+        SpamMove,
+        SpamAttack,
+        SpamSkill,
+    }
+
+    impl Environment for CalmRoomEnv {
+        type Action = Act;
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                steps: 0,
+                enemy_alive: true,
+                door_entered: false,
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<Act>) {
+            out.push(Act::Idle);
+            out.push(Act::WalkDoor);
+            out.push(Act::SpamMove);
+            out.push(Act::SpamAttack);
+            out.push(Act::SpamSkill);
+        }
+        fn action_cost(&self, action: &Act) -> u32 {
+            match *action {
+                Act::Idle => 0,
+                Act::WalkDoor => 1,
+                Act::SpamMove => 3,
+                Act::SpamAttack => 4,
+                Act::SpamSkill => 6,
+            }
+        }
+        fn step(&mut self, action: &Act) {
+            if self.enemy_alive && *action == Act::SpamAttack {
+                self.enemy_alive = false;
+            } else if !self.enemy_alive && self.steps >= 4 && *action == Act::WalkDoor {
+                self.door_entered = true;
+            }
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.door_entered || self.steps >= 8
+        }
+        fn score(&self) -> f64 {
+            let mut s = 0.0;
+            if !self.enemy_alive {
+                s += 100.0;
+            }
+            if self.door_entered {
+                s += 500.0;
+            }
+            s
+        }
+        fn coverage_cell(&self) -> Option<u64> {
+            Some(u64::from(!self.enemy_alive) | (u64::from(self.door_entered) << 1))
+        }
+        fn state_hash(&self) -> u64 {
+            ((self.steps as u64) << 4)
+                | (u64::from(!self.enemy_alive) << 1)
+                | u64::from(self.door_entered)
+        }
+    }
+
+    impl Snapshot for CalmRoomEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let check = |env: &CalmRoomEnv, a: &mut Assertions| {
+        a.sometimes("cleared_enemy", !env.enemy_alive);
+        a.sometimes("entered_door", env.door_entered);
+    };
+
+    let cfg = ExploreConfig {
+        seed_start: 0,
+        seed_count: 2,
+        max_steps_per_episode: 8,
+        branches: 24,
+        branch_steps: 8,
+        wave_size: 8,
+        max_cells: 16,
+        checkpoint_interval: 2,
+        max_hold_steps: 2,
+        swarm: false,
+        fault_bits: 0,
+        lookahead_samples: 5,
+        lookahead_horizon: 1,
+        lookahead_percent: 100,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+
+    let prefix = explore::<CalmRoomEnv, _>(&cfg, check).unwrap();
+    let snap = explore_snapshotted::<CalmRoomEnv, _>(&cfg, check).unwrap();
+    assert_eq!(prefix.cells.len(), snap.cells.len());
+
+    // Optimal parsimonious trace: Attack at step 0 (kills enemy), Idle at steps 1..4 (waiting
+    // for door at step 4), WalkDoor at step 4 -> total cost 4 + 0 + 0 + 0 + 1 = 5.
+    let witness = &snap.milestone_witnesses["entered_door"];
+    assert_eq!(witness.actions[0], Act::SpamAttack);
+    assert!(
+        witness.actions[1..4].iter().all(|a| *a == Act::Idle),
+        "expected Idle while waiting for door, got {:?}",
+        witness.actions
+    );
+    assert_eq!(witness.actions[4], Act::WalkDoor);
+    assert_eq!(witness.action_cost, 5);
+}
