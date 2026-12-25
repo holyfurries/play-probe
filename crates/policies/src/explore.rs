@@ -2806,40 +2806,62 @@ fn select_parent_key<A>(
         return None;
     }
 
-    // Two-level fault-stratified parent selection: when multiple fault strata are
-    // active, pick the stratum inversely proportional to its cumulative selections
-    // so easier fault regimes cannot starve harder ones (for example Tier III/IV).
+    // Hybrid fault-stratified + frontier-focused parent selection:
+    // - Guided branches targeting signal `sig` focus 75% of the time on strata that
+    //   actually carry `sig`, balanced fairly across those strata (so Tier I-IV boss
+    //   strata all get deep lookahead pressure instead of losing to Room 0 or Tier I).
+    // - Unguided branches split 50/50 between fault-stratified breadth (preventing
+    //   easier fault regimes from starving harder ones) and full-frontier depth
+    //   (preventing 40+ distinct fault masks from diluting deep progressions).
     let chosen_cells: Vec<(&CellKey, &ArchiveCell<A>)> = if by_stratum.len() == 1 {
         by_stratum.into_values().next().expect("checked non-empty")
     } else {
-        let mut stratum_weights: Vec<(u64, u64)> = Vec::with_capacity(by_stratum.len());
-        let mut total_stratum_weight = 0_u64;
-        for (&mask, cells) in &by_stratum {
-            let stratum_selections: u64 = cells.iter().map(|(_, c)| c.selections).sum();
-            let bucket = (stratum_selections / 4) + 1;
-            let base = (1_000_000_u64 / bucket.saturating_mul(bucket)).max(1);
-            let has_target = target_guidance
-                .is_some_and(|sig| cells.iter().any(|(_, c)| c.guidance.contains_key(sig)));
-            let w = if has_target {
-                base.saturating_mul(2)
-            } else {
-                base
-            };
-            stratum_weights.push((mask, w));
-            total_stratum_weight = total_stratum_weight.saturating_add(w);
-        }
-        let mut pick = rng.next_u64() % total_stratum_weight.max(1);
-        let mut chosen_mask = stratum_weights[0].0;
-        for (mask, w) in stratum_weights {
-            if pick < w {
-                chosen_mask = mask;
-                break;
+        let sig_strata: Vec<u64> = target_guidance
+            .map(|sig| {
+                by_stratum
+                    .iter()
+                    .filter(|(_, cells)| cells.iter().any(|(_, c)| c.guidance.contains_key(sig)))
+                    .map(|(&mask, _)| mask)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let pick_stratum_mask = |masks: &[u64],
+                                 map: &BTreeMap<u64, Vec<(&CellKey, &ArchiveCell<A>)>>,
+                                 rng: &mut SeedRng|
+         -> u64 {
+            let mut weights = Vec::with_capacity(masks.len());
+            let mut total = 0_u64;
+            for &mask in masks {
+                let cells = &map[&mask];
+                let sels: u64 = cells.iter().map(|(_, c)| c.selections).sum();
+                let bucket = (sels / 4) + 1;
+                let w = (1_000_000_u64 / bucket.saturating_mul(bucket)).max(1);
+                weights.push((mask, w));
+                total = total.saturating_add(w);
             }
-            pick -= w;
+            let mut pick = rng.next_u64() % total.max(1);
+            let mut chosen_mask = weights[0].0;
+            for (mask, w) in weights {
+                if pick < w {
+                    chosen_mask = mask;
+                    break;
+                }
+                pick -= w;
+            }
+            chosen_mask
+        };
+
+        if !sig_strata.is_empty() && rng.next_usize(4) != 0 {
+            let mask = pick_stratum_mask(&sig_strata, &by_stratum, rng);
+            by_stratum.remove(&mask).expect("chosen stratum must exist")
+        } else if rng.next_usize(2) == 0 {
+            let all_masks: Vec<u64> = by_stratum.keys().copied().collect();
+            let mask = pick_stratum_mask(&all_masks, &by_stratum, rng);
+            by_stratum.remove(&mask).expect("chosen stratum must exist")
+        } else {
+            by_stratum.into_values().flatten().collect()
         }
-        by_stratum
-            .remove(&chosen_mask)
-            .expect("chosen stratum must exist")
     };
 
     let mut freqs = BTreeMap::new();
