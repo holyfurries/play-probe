@@ -1871,3 +1871,183 @@ fn macro_harvesting_and_nst_discover_multi_step_combo_deterministically() {
         "expected corpus-seeded macro/NST run to solve all 4 stages in 32 branches"
     );
 }
+
+#[test]
+fn fault_stratified_archive_and_bpe_composition_preserve_hard_regimes_deterministically() {
+    use play_probe_core::{Assertions, Outcome, Snapshot};
+    use play_probe_policies::explore::{ExploreConfig, explore, explore_snapshotted};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Move {
+        Idle,
+        StepA,
+        StepB,
+        Detour,
+    }
+
+    /// Asymmetric 2-stratum environment:
+    /// - `fault_mask == 0` (easy): produces dozens of high-scoring cells (`score = 1000+`)
+    ///   and easy milestones that would normally flood a tight `max_cells = 12` archive.
+    /// - `fault_mask == 1` (hard): stays at low score (`0..40`) and requires 3 pairs of
+    ///   `[StepA, StepB]` to reach the unique `"hard_deep"` milestone.
+    #[derive(Clone, Debug)]
+    struct StratifiedEnv {
+        hard: bool,
+        depth: u8,
+        need_b: bool,
+        easy_branch: u8,
+        steps: usize,
+    }
+
+    impl Environment for StratifiedEnv {
+        type Action = Move;
+
+        fn from_seed(_seed: u64) -> Self {
+            Self::from_seed_with_faults(0, 0)
+        }
+
+        fn from_seed_with_faults(_seed: u64, fault_mask: u64) -> Self {
+            Self {
+                hard: (fault_mask & 1) != 0,
+                depth: 0,
+                need_b: false,
+                easy_branch: 0,
+                steps: 0,
+            }
+        }
+
+        fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+            out.extend_from_slice(&[Move::Idle, Move::StepA, Move::StepB, Move::Detour]);
+        }
+
+        fn step(&mut self, action: &Self::Action) {
+            self.steps += 1;
+            if !self.hard {
+                match action {
+                    Move::StepA => self.easy_branch = self.easy_branch.wrapping_add(1),
+                    Move::StepB => self.easy_branch = self.easy_branch.wrapping_add(3),
+                    Move::Detour => self.easy_branch = self.easy_branch.wrapping_add(7),
+                    Move::Idle => {}
+                }
+                self.depth = self.depth.saturating_add(1).min(20);
+            } else {
+                match (self.need_b, action) {
+                    (false, Move::StepA) => self.need_b = true,
+                    (true, Move::StepB) => {
+                        self.need_b = false;
+                        self.depth = self.depth.saturating_add(1);
+                    }
+                    (_, Move::StepA) => self.need_b = true,
+                    _ => self.need_b = false,
+                }
+            }
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.steps >= 24
+        }
+
+        fn outcome(&self) -> Outcome {
+            if self.hard && self.depth >= 3 {
+                Outcome::Win
+            } else {
+                Outcome::Terminal
+            }
+        }
+
+        fn score(&self) -> f64 {
+            if !self.hard {
+                1000.0 + f64::from(self.depth) * 50.0 + f64::from(self.easy_branch)
+            } else {
+                f64::from(self.depth) * 10.0
+            }
+        }
+
+        fn coverage_cell(&self) -> Option<u64> {
+            if !self.hard {
+                Some((u64::from(self.depth) << 8) | u64::from(self.easy_branch % 32))
+            } else {
+                Some(u64::from(self.depth))
+            }
+        }
+
+        fn state_hash(&self) -> u64 {
+            ((self.steps as u64) << 16)
+                | (u64::from(self.hard) << 15)
+                | (u64::from(self.depth) << 8)
+                | (u64::from(self.need_b) << 7)
+                | u64::from(self.easy_branch)
+        }
+    }
+
+    impl Snapshot for StratifiedEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let mut cfg = ExploreConfig {
+        seed_start: 0,
+        seed_count: 2,
+        max_steps_per_episode: 24,
+        branches: 96,
+        branch_steps: 12,
+        wave_size: 16,
+        max_cells: 12,
+        checkpoint_interval: 2,
+        max_hold_steps: 4,
+        swarm: false,
+        fault_bits: 1,
+        lookahead_samples: 4,
+        lookahead_horizon: 3,
+        lookahead_percent: 25,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+    let check = |env: &StratifiedEnv, a: &mut Assertions| {
+        a.maximize("depth", f64::from(env.depth));
+        a.sometimes("easy_progress", !env.hard && env.depth >= 2);
+        a.sometimes("hard_deep", env.hard && env.depth >= 3);
+    };
+
+    let prefix = explore::<StratifiedEnv, _>(&cfg, check).unwrap();
+    let snap_serial = explore_snapshotted::<StratifiedEnv, _>(&cfg, check).unwrap();
+    cfg.workers = 4;
+    let snap_parallel = explore_snapshotted::<StratifiedEnv, _>(&cfg, check).unwrap();
+
+    // Strict prefix == serial == parallel determinism with fault stratification + BPE composition.
+    assert_eq!(prefix.macros_composed, snap_serial.macros_composed);
+    assert_eq!(snap_serial.macros_composed, snap_parallel.macros_composed);
+    assert_eq!(prefix.cells.len(), snap_parallel.cells.len());
+    for (a, b) in prefix.cells.iter().zip(&snap_parallel.cells) {
+        assert_eq!(
+            (a.cell_id, a.key.fault_mask, a.state_hash, a.step),
+            (b.cell_id, b.key.fault_mask, b.state_hash, b.step)
+        );
+    }
+
+    // Hard fault stratum must retain archive slots (never starved out by high-scoring easy cells)
+    // and reach its hard-only milestone.
+    let hard_cells = snap_parallel
+        .cells
+        .iter()
+        .filter(|c| c.key.fault_mask == 1)
+        .count();
+    assert!(
+        hard_cells >= 2,
+        "expected fault-stratified pruning to retain hard-stratum cells, got {hard_cells}/{}",
+        snap_parallel.cells.len()
+    );
+    assert!(
+        snap_parallel.milestone_witnesses.contains_key("hard_deep"),
+        "expected fault-stratified parent selection to reach hard_deep milestone"
+    );
+    assert!(
+        snap_parallel.macros_composed > 0,
+        "expected periodic BPE frontier composition to produce composed macros"
+    );
+}

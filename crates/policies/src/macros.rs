@@ -13,14 +13,26 @@ use serde::{Deserialize, Serialize};
 
 /// Shortest multi-verb sequence harvested as a reusable macro.
 pub const MIN_MACRO_LEN: usize = 2;
-/// Longest multi-verb sequence harvested as a reusable macro.
+/// Longest multi-verb sequence harvested directly from a single breakthrough.
 pub const MAX_MACRO_LEN: usize = 4;
+/// Longest multi-verb sequence produced by hierarchical BPE frontier composition.
+pub const MAX_COMPOSED_MACRO_LEN: usize = 8;
 /// Upper bound on retained macros per exploration campaign.
 pub const MAX_MACROS: usize = 128;
 /// Upper bound on retained N-gram statistics across orders and context buckets.
 pub const MAX_NGRAM_ENTRIES: usize = 4096;
 /// Distinct source `coverage_cell` tags remembered per macro for context affinity.
 const MAX_SOURCE_CELLS: usize = 4;
+/// Iterative BPE merge rounds per frontier composition pass.
+const BPE_ROUNDS: usize = 4;
+/// Maximum archived frontier paths scanned per BPE composition pass.
+const BPE_MAX_PATHS: usize = 64;
+/// Maximum suffix actions scanned per frontier path during BPE composition.
+const BPE_PATH_TAIL: usize = 64;
+/// Minimum non-overlapping occurrences required to merge a BPE token pair.
+const BPE_MIN_PAIR_OCCURRENCES: usize = 3;
+/// Minimum distinct frontier paths containing a pair before merging.
+const BPE_MIN_PAIR_PATHS: usize = 2;
 /// Exploration epsilon (percent) for NST action sampling.
 const NST_EPSILON_PCT: usize = 15;
 /// Local credit window (steps before a breakthrough) boosted in NST updates.
@@ -93,6 +105,8 @@ pub struct DiscoveredMacro<A> {
     pub actions: Vec<A>,
     #[serde(default)]
     pub source_cell: Option<u64>,
+    #[serde(default)]
+    pub composed: bool,
     pub discoveries: u64,
     pub uses: u64,
     pub reward_sum: f64,
@@ -103,6 +117,7 @@ struct MacroEntry<A> {
     actions: Vec<A>,
     fingerprint: u64,
     source_cells: Vec<u64>,
+    composed: bool,
     discoveries: u64,
     uses: u64,
     reward_sum: f64,
@@ -155,6 +170,10 @@ where
         self.total_uses
     }
 
+    pub fn composed_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.composed).count()
+    }
+
     /// Harvest a breakthrough action slice if it spans `MIN_MACRO_LEN..=MAX_MACRO_LEN`
     /// steps and contains at least two distinct actions.
     pub fn record_breakthrough(
@@ -163,7 +182,37 @@ where
         source_cell: Option<u64>,
         credit: f64,
     ) -> bool {
-        if !(MIN_MACRO_LEN..=MAX_MACRO_LEN).contains(&slice.len()) {
+        self.record_sequence(slice, source_cell, credit, false, MAX_MACRO_LEN, 1)
+    }
+
+    fn record_composed(
+        &mut self,
+        slice: &[A],
+        source_cell: Option<u64>,
+        distinct_paths: usize,
+    ) -> bool {
+        let support = (distinct_paths as u64).clamp(1, 4);
+        let credit = 0.65 * (support as f64);
+        self.record_sequence(
+            slice,
+            source_cell,
+            credit,
+            true,
+            MAX_COMPOSED_MACRO_LEN,
+            support,
+        )
+    }
+
+    fn record_sequence(
+        &mut self,
+        slice: &[A],
+        source_cell: Option<u64>,
+        credit: f64,
+        composed: bool,
+        max_len: usize,
+        initial_discoveries: u64,
+    ) -> bool {
+        if !(MIN_MACRO_LEN..=max_len).contains(&slice.len()) {
             return false;
         }
         // Single-action repeats are already covered by Sticky and constant-hold Lookahead.
@@ -171,13 +220,16 @@ where
             return false;
         }
         let credit = if credit.is_finite() {
-            credit.clamp(0.0, 2.0)
+            credit.clamp(0.0, 4.0)
         } else {
             0.0
         };
         if let Some(existing) = self.entries.iter_mut().find(|e| e.actions == slice) {
             existing.discoveries = existing.discoveries.saturating_add(1);
-            existing.reward_sum += credit;
+            existing.reward_sum += credit.min(1.0);
+            if composed {
+                existing.composed = true;
+            }
             if let Some(cell) = source_cell
                 && !existing.source_cells.contains(&cell)
                 && existing.source_cells.len() < MAX_SOURCE_CELLS
@@ -195,11 +247,165 @@ where
             actions: slice.to_vec(),
             fingerprint,
             source_cells,
-            discoveries: 1,
+            composed,
+            discoveries: initial_discoveries.max(1),
             uses: 0,
             reward_sum: credit,
         });
         true
+    }
+
+    /// Run bounded iterative BPE-style pair merging over archived frontier paths to
+    /// compose recurring sub-motifs into longer hierarchical macros (`2..=8` steps).
+    ///
+    /// Deterministic given `frontier_paths` order. Returns the number of newly added
+    /// or reinforced composed macros.
+    pub fn compose_from_frontier(&mut self, frontier_paths: &[(&[A], Option<u64>)]) -> usize {
+        if frontier_paths.len() < BPE_MIN_PAIR_PATHS {
+            return 0;
+        }
+
+        let mut vocab: Vec<Vec<A>> = Vec::new();
+        let mut atom_buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut seqs: Vec<(Vec<usize>, Option<u64>)> =
+            Vec::with_capacity(frontier_paths.len().min(BPE_MAX_PATHS));
+
+        for &(actions, cell) in frontier_paths.iter().take(BPE_MAX_PATHS) {
+            if actions.len() < MIN_MACRO_LEN {
+                continue;
+            }
+            let start = actions.len().saturating_sub(BPE_PATH_TAIL);
+            let mut tokens = Vec::with_capacity(actions.len() - start);
+            for act in &actions[start..] {
+                let fp = action_fingerprint(act);
+                let tok_id = if let Some(found) = atom_buckets
+                    .get(&fp)
+                    .and_then(|ids| ids.iter().copied().find(|&id| vocab[id][0] == *act))
+                {
+                    found
+                } else {
+                    let id = vocab.len();
+                    vocab.push(vec![act.clone()]);
+                    atom_buckets.entry(fp).or_default().push(id);
+                    id
+                };
+                tokens.push(tok_id);
+            }
+            seqs.push((tokens, cell));
+        }
+        if seqs.len() < BPE_MIN_PAIR_PATHS {
+            return 0;
+        }
+
+        let mut composed_updates = 0_usize;
+        for _round in 0..BPE_ROUNDS {
+            // (pair) -> (non-overlapping occurrences, distinct paths, first source cell)
+            let mut pair_counts: BTreeMap<(usize, usize), (usize, usize, Option<u64>)> =
+                BTreeMap::new();
+
+            for (tokens, cell) in &seqs {
+                if tokens.len() < 2 {
+                    continue;
+                }
+                let mut seen_in_path: BTreeMap<(usize, usize), ()> = BTreeMap::new();
+                let mut last_same_pair_at: Option<((usize, usize), usize)> = None;
+                for i in 0..(tokens.len() - 1) {
+                    let pair = (tokens[i], tokens[i + 1]);
+                    if pair.0 == pair.1
+                        && last_same_pair_at.is_some_and(|(p, at)| p == pair && at + 1 == i)
+                    {
+                        last_same_pair_at = None;
+                        continue;
+                    }
+                    if pair.0 == pair.1 {
+                        last_same_pair_at = Some((pair, i));
+                    }
+                    let entry = pair_counts.entry(pair).or_insert((0, 0, *cell));
+                    entry.0 += 1;
+                    if seen_in_path.insert(pair, ()).is_none() {
+                        entry.1 += 1;
+                    }
+                }
+            }
+
+            struct BestPair<A> {
+                pair: (usize, usize),
+                merged: Vec<A>,
+                occ: usize,
+                paths: usize,
+                cell: Option<u64>,
+                fp: u64,
+            }
+            let mut best: Option<BestPair<A>> = None;
+            for ((a, b), (occ, paths, cell)) in pair_counts {
+                if occ < BPE_MIN_PAIR_OCCURRENCES || paths < BPE_MIN_PAIR_PATHS {
+                    continue;
+                }
+                let merged_len = vocab[a].len() + vocab[b].len();
+                if merged_len > MAX_COMPOSED_MACRO_LEN {
+                    continue;
+                }
+                let mut merged = Vec::with_capacity(merged_len);
+                merged.extend_from_slice(&vocab[a]);
+                merged.extend_from_slice(&vocab[b]);
+                if merged.iter().all(|act| act == &merged[0]) {
+                    continue;
+                }
+                let fp = sequence_fingerprint(&merged);
+                let replace = match &best {
+                    None => true,
+                    Some(cur) => (occ, paths, merged_len)
+                        .cmp(&(cur.occ, cur.paths, cur.merged.len()))
+                        .then_with(|| cur.fp.cmp(&fp))
+                        .is_gt(),
+                };
+                if replace {
+                    best = Some(BestPair {
+                        pair: (a, b),
+                        merged,
+                        occ,
+                        paths,
+                        cell,
+                        fp,
+                    });
+                }
+            }
+
+            let Some(BestPair {
+                pair: (best_a, best_b),
+                merged,
+                paths,
+                cell,
+                ..
+            }) = best
+            else {
+                break;
+            };
+            let new_tok = vocab.len();
+            vocab.push(merged.clone());
+
+            for (tokens, _) in &mut seqs {
+                if tokens.len() < 2 {
+                    continue;
+                }
+                let mut rewritten = Vec::with_capacity(tokens.len());
+                let mut i = 0;
+                while i < tokens.len() {
+                    if i + 1 < tokens.len() && tokens[i] == best_a && tokens[i + 1] == best_b {
+                        rewritten.push(new_tok);
+                        i += 2;
+                    } else {
+                        rewritten.push(tokens[i]);
+                        i += 1;
+                    }
+                }
+                *tokens = rewritten;
+            }
+
+            self.record_composed(&merged, cell, paths);
+            composed_updates += 1;
+        }
+        composed_updates
     }
 
     /// Credit a macro that was invoked during a branch with that branch's discovery reward.
@@ -338,6 +544,7 @@ where
             .map(|e| DiscoveredMacro {
                 actions: e.actions.clone(),
                 source_cell: e.source_cells.first().copied(),
+                composed: e.composed,
                 discoveries: e.discoveries,
                 uses: e.uses,
                 reward_sum: e.reward_sum,
@@ -659,6 +866,32 @@ mod tests {
         assert!(
             hits_good > hits_bad * 3,
             "expected NST to strongly favor winning 3-gram continuation ({hits_good} vs {hits_bad})"
+        );
+    }
+
+    #[test]
+    fn bpe_compose_from_frontier_synthesizes_hierarchical_multi_step_macros() {
+        let mut lib = MacroLibrary::default();
+        // Recurring 4-verb routine `[1, 2, 3, 4]` interleaved with constant `[0, 0, 0, 0]` padding.
+        let p1 = [0_u8, 0, 0, 0, 1, 2, 3, 4, 1, 2, 3, 4];
+        let p2 = [1_u8, 2, 3, 4, 0, 0, 0, 1, 2, 3, 4, 0];
+        let p3 = [1_u8, 2, 3, 4, 1, 2, 3, 4, 0, 0];
+        let paths: Vec<(&[u8], Option<u64>)> = vec![(&p1, Some(1)), (&p2, Some(2)), (&p3, Some(3))];
+
+        let added = lib.compose_from_frontier(&paths);
+        lib.prune();
+        assert!(added >= 3, "expected multi-round BPE merges, got {added}");
+        assert!(lib.composed_count() >= 3);
+        let top = lib.top_macros(16);
+        assert!(
+            top.iter()
+                .all(|m| m.actions.iter().any(|a| *a != m.actions[0])),
+            "BPE must never compose trivial single-action repeats: {top:?}"
+        );
+        assert!(
+            top.iter()
+                .any(|m| m.composed && m.actions == vec![1, 2, 3, 4]),
+            "expected hierarchical merge `[1, 2, 3, 4]`, got {top:?}"
         );
     }
 }

@@ -388,6 +388,8 @@ pub struct ExploreReport<A> {
     #[serde(default)]
     pub macros_discovered: usize,
     #[serde(default)]
+    pub macros_composed: usize,
+    #[serde(default)]
     pub macro_invocations: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovered_macros: Vec<DiscoveredMacro<A>>,
@@ -1110,6 +1112,9 @@ where
         }
 
         prune_archive(&mut archive, &mut snapshots, config.max_cells);
+        if include_default_arms && (waves_run + 1).is_multiple_of(4) {
+            compose_macros_from_archive(&archive, &mut macro_library);
+        }
         macro_library.prune();
         ngram_table.prune();
         completed_branches += wave_count;
@@ -1144,6 +1149,7 @@ where
         corpus: corpus_stats,
         strategy_stats: bandit.into_stats(),
         macros_discovered: macro_library.len(),
+        macros_composed: macro_library.composed_count(),
         macro_invocations: macro_library.total_uses(),
         discovered_macros: macro_library.top_macros(16),
         assertions: merged_assertions,
@@ -1441,6 +1447,9 @@ where
     }
 
     prune_archive(archive, snapshots, config.max_cells);
+    if include_default_arms {
+        compose_macros_from_archive(archive, macro_library);
+    }
     macro_library.prune();
     ngram_table.prune();
     stats.macros_seeded = macro_library.len();
@@ -2656,12 +2665,49 @@ fn active_guidance_targets(assertions: &Assertions) -> Vec<String> {
     active
 }
 
+fn compose_macros_from_archive<A>(
+    archive: &BTreeMap<CellKey, ArchiveCell<A>>,
+    macro_library: &mut MacroLibrary<A>,
+) where
+    A: Clone + std::fmt::Debug + PartialEq,
+{
+    if archive.len() < 2 {
+        return;
+    }
+    let mut ranked: Vec<&ArchiveCell<A>> = archive
+        .values()
+        .filter(|cell| cell.actions.len() >= crate::macros::MIN_MACRO_LEN)
+        .collect();
+    if ranked.len() < 2 {
+        return;
+    }
+    ranked.sort_by(|a, b| {
+        b.reached
+            .len()
+            .cmp(&a.reached.len())
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.step.cmp(&a.step))
+            .then_with(|| a.cell_id.cmp(&b.cell_id))
+    });
+    let paths: Vec<(&[A], Option<u64>)> = ranked
+        .into_iter()
+        .map(|cell| (cell.actions.as_slice(), Some(cell.key.state_cell)))
+        .collect();
+    let _ = macro_library.compose_from_frontier(&paths);
+}
+
 fn guidance_champions<A>(
     archive: &BTreeMap<CellKey, ArchiveCell<A>>,
 ) -> (BTreeMap<CellKey, usize>, BTreeMap<String, CellKey>) {
+    guidance_champions_iter(archive.iter())
+}
+
+fn guidance_champions_iter<'a, A: 'a>(
+    items: impl Iterator<Item = (&'a CellKey, &'a ArchiveCell<A>)>,
+) -> (BTreeMap<CellKey, usize>, BTreeMap<String, CellKey>) {
     let mut best_by_signal: BTreeMap<String, (CellKey, GuidanceDirection, f64, usize, f64, u64)> =
         BTreeMap::new();
-    for (&key, cell) in archive {
+    for (&key, cell) in items {
         for (name, stats) in &cell.guidance {
             if !stats.latest.is_finite() {
                 continue;
@@ -2710,36 +2756,117 @@ fn guidance_champions<A>(
     (counts, by_signal)
 }
 
+fn per_stratum_champions<A>(
+    archive: &BTreeMap<CellKey, ArchiveCell<A>>,
+) -> BTreeMap<CellKey, usize> {
+    let mut by_stratum: BTreeMap<u64, Vec<(&CellKey, &ArchiveCell<A>)>> = BTreeMap::new();
+    for (key, cell) in archive {
+        by_stratum
+            .entry(key.fault_mask)
+            .or_default()
+            .push((key, cell));
+    }
+    let mut counts = BTreeMap::new();
+    for cells in by_stratum.values() {
+        let (local_champs, _) = guidance_champions_iter(cells.iter().copied());
+        for (k, c) in local_champs {
+            *counts.entry(k).or_insert(0) += c;
+        }
+        // Protect each stratum's top-scoring cell too even when no guidance is emitted.
+        if let Some((&best_key, _)) = cells.iter().copied().max_by(|(_, a), (_, b)| {
+            a.reached
+                .len()
+                .cmp(&b.reached.len())
+                .then_with(|| a.score.total_cmp(&b.score))
+                .then_with(|| b.step.cmp(&a.step))
+                .then_with(|| b.cell_id.cmp(&a.cell_id))
+        }) {
+            *counts.entry(best_key).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 fn select_parent_key<A>(
     archive: &BTreeMap<CellKey, ArchiveCell<A>>,
     max_steps_per_episode: usize,
     target_guidance: Option<&str>,
     rng: &mut SeedRng,
 ) -> Option<CellKey> {
-    let freqs = marker_frequencies(archive);
-    let (champ_counts, champ_by_signal) = guidance_champions(archive);
+    let mut by_stratum: BTreeMap<u64, Vec<(&CellKey, &ArchiveCell<A>)>> = BTreeMap::new();
+    for (key, cell) in archive {
+        if cell.step < max_steps_per_episode {
+            by_stratum
+                .entry(key.fault_mask)
+                .or_default()
+                .push((key, cell));
+        }
+    }
+    if by_stratum.is_empty() {
+        return None;
+    }
+
+    // Two-level fault-stratified parent selection: when multiple fault strata are
+    // active, pick the stratum inversely proportional to its cumulative selections
+    // so easier fault regimes cannot starve harder ones (for example Tier III/IV).
+    let chosen_cells: Vec<(&CellKey, &ArchiveCell<A>)> = if by_stratum.len() == 1 {
+        by_stratum.into_values().next().expect("checked non-empty")
+    } else {
+        let mut stratum_weights: Vec<(u64, u64)> = Vec::with_capacity(by_stratum.len());
+        let mut total_stratum_weight = 0_u64;
+        for (&mask, cells) in &by_stratum {
+            let stratum_selections: u64 = cells.iter().map(|(_, c)| c.selections).sum();
+            let bucket = (stratum_selections / 4) + 1;
+            let base = (1_000_000_u64 / bucket.saturating_mul(bucket)).max(1);
+            let has_target = target_guidance
+                .is_some_and(|sig| cells.iter().any(|(_, c)| c.guidance.contains_key(sig)));
+            let w = if has_target {
+                base.saturating_mul(2)
+            } else {
+                base
+            };
+            stratum_weights.push((mask, w));
+            total_stratum_weight = total_stratum_weight.saturating_add(w);
+        }
+        let mut pick = rng.next_u64() % total_stratum_weight.max(1);
+        let mut chosen_mask = stratum_weights[0].0;
+        for (mask, w) in stratum_weights {
+            if pick < w {
+                chosen_mask = mask;
+                break;
+            }
+            pick -= w;
+        }
+        by_stratum
+            .remove(&chosen_mask)
+            .expect("chosen stratum must exist")
+    };
+
+    let mut freqs = BTreeMap::new();
+    for (_, cell) in &chosen_cells {
+        for marker in &cell.reached {
+            *freqs.entry(marker.clone()).or_insert(0) += 1;
+        }
+    }
+    let (champ_counts, champ_by_signal) = guidance_champions_iter(chosen_cells.iter().copied());
     let target_champ_key = target_guidance.and_then(|name| champ_by_signal.get(name).copied());
-    let archive_len = archive.len().max(1);
-    let total_weight: u64 = archive
+    let pool_len = chosen_cells.len().max(1);
+    let total_weight: u64 = chosen_cells
         .iter()
-        .filter(|(_, cell)| cell.step < max_steps_per_episode)
         .map(|(key, cell)| {
             let champ_count = champ_counts.get(key).copied().unwrap_or(0);
-            let is_target_champ = target_champ_key == Some(*key);
-            cell_weight(cell, &freqs, archive_len, champ_count, is_target_champ)
+            let is_target_champ = target_champ_key == Some(**key);
+            cell_weight(cell, &freqs, pool_len, champ_count, is_target_champ)
         })
         .sum();
     if total_weight == 0 {
         return None;
     }
     let mut pick = rng.next_u64() % total_weight;
-    for (key, cell) in archive {
-        if cell.step >= max_steps_per_episode {
-            continue;
-        }
+    for (key, cell) in chosen_cells {
         let champ_count = champ_counts.get(key).copied().unwrap_or(0);
         let is_target_champ = target_champ_key == Some(*key);
-        let weight = cell_weight(cell, &freqs, archive_len, champ_count, is_target_champ);
+        let weight = cell_weight(cell, &freqs, pool_len, champ_count, is_target_champ);
         if pick < weight {
             return Some(*key);
         }
@@ -3086,8 +3213,20 @@ fn prune_archive<A, S>(
     }
     let mut freqs = marker_frequencies(archive);
     let (mut champ_counts, _) = guidance_champions(archive);
+    let mut stratum_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for key in archive.keys() {
+        *stratum_counts.entry(key.fault_mask).or_insert(0) += 1;
+    }
+    let mut stratum_champs = if stratum_counts.len() > 1 {
+        per_stratum_champions(archive)
+    } else {
+        BTreeMap::new()
+    };
+
     while archive.len() > max_cells {
         let archive_len = archive.len();
+        let active_strata = stratum_counts.len().max(1);
+        let fair_share = (max_cells / active_strata).max(1);
         let victim = archive
             .iter()
             .min_by(|(ka, a), (kb, b)| {
@@ -3095,10 +3234,21 @@ fn prune_archive<A, S>(
                 let (b_unique, b_rarest) = cell_rarity(b, &freqs, archive_len);
                 let a_champ = champ_counts.get(ka).copied().unwrap_or(0);
                 let b_champ = champ_counts.get(kb).copied().unwrap_or(0);
-                let a_protected = a_unique > 0 || a_champ > 0;
-                let b_protected = b_unique > 0 || b_champ > 0;
+                let a_stratum_cnt = stratum_counts.get(&ka.fault_mask).copied().unwrap_or(1);
+                let b_stratum_cnt = stratum_counts.get(&kb.fault_mask).copied().unwrap_or(1);
+                let a_over_quota = active_strata > 1 && a_stratum_cnt > fair_share;
+                let b_over_quota = active_strata > 1 && b_stratum_cnt > fair_share;
+                let a_stratum_champ = stratum_champs.get(ka).copied().unwrap_or(0);
+                let b_stratum_champ = stratum_champs.get(kb).copied().unwrap_or(0);
+                let a_protected =
+                    a_unique > 0 || a_champ > 0 || (active_strata > 1 && a_stratum_cnt <= 1);
+                let b_protected =
+                    b_unique > 0 || b_champ > 0 || (active_strata > 1 && b_stratum_cnt <= 1);
                 a_protected
                     .cmp(&b_protected)
+                    // Evict from over-quota fault strata before touching under-quota strata.
+                    .then_with(|| (!a_over_quota).cmp(&(!b_over_quota)))
+                    .then_with(|| a_stratum_champ.cmp(&b_stratum_champ))
                     .then_with(|| a_unique.cmp(&b_unique))
                     .then_with(|| a_champ.cmp(&b_champ))
                     .then_with(|| a.reached.len().cmp(&b.reached.len()))
@@ -3111,6 +3261,7 @@ fn prune_archive<A, S>(
             .map(|(k, _)| *k);
         if let Some(key) = victim {
             let was_champ = champ_counts.remove(&key).unwrap_or(0) > 0;
+            let was_stratum_champ = stratum_champs.remove(&key).unwrap_or(0) > 0;
             if let Some(removed) = archive.remove(&key) {
                 for marker in &removed.reached {
                     if let Some(count) = freqs.get_mut(marker) {
@@ -3118,9 +3269,18 @@ fn prune_archive<A, S>(
                     }
                 }
             }
+            if let Some(cnt) = stratum_counts.get_mut(&key.fault_mask) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    stratum_counts.remove(&key.fault_mask);
+                }
+            }
             snapshots.remove(&key);
             if was_champ {
                 champ_counts = guidance_champions(archive).0;
+            }
+            if was_stratum_champ && stratum_counts.len() > 1 {
+                stratum_champs = per_stratum_champions(archive);
             }
         } else {
             break;

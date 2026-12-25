@@ -282,6 +282,8 @@ pub struct MacroSummary {
     pub actions: Vec<String>,
     #[serde(default)]
     pub source_cell: Option<u64>,
+    #[serde(default)]
+    pub composed: bool,
     pub discoveries: u64,
     pub uses: u64,
     pub reward_sum: f64,
@@ -301,6 +303,8 @@ pub struct ExplorationSummary {
     pub nemesis_injections: u64,
     #[serde(default)]
     pub macros_discovered: usize,
+    #[serde(default)]
+    pub macros_composed: usize,
     #[serde(default)]
     pub macro_invocations: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2406,6 +2410,7 @@ where
         .map(|m| MacroSummary {
             actions: m.actions.iter().map(|a| format!("{a:?}")).collect(),
             source_cell: m.source_cell,
+            composed: m.composed,
             discoveries: m.discoveries,
             uses: m.uses,
             reward_sum: m.reward_sum,
@@ -2421,6 +2426,7 @@ where
         lookahead_probes: report.lookahead_probes,
         nemesis_injections: report.nemesis_injections,
         macros_discovered: report.macros_discovered,
+        macros_composed: report.macros_composed,
         macro_invocations: report.macro_invocations,
         top_macros,
         elapsed_ms: report.elapsed_ms,
@@ -3136,10 +3142,17 @@ fn print_run_result(
             extras.push(format!("{} nemesis faults", exp.nemesis_injections));
         }
         if exp.macros_discovered > 0 {
-            extras.push(format!(
-                "{} macros ({} uses)",
-                exp.macros_discovered, exp.macro_invocations
-            ));
+            if exp.macros_composed > 0 {
+                extras.push(format!(
+                    "{} macros ({} composed, {} uses)",
+                    exp.macros_discovered, exp.macros_composed, exp.macro_invocations
+                ));
+            } else {
+                extras.push(format!(
+                    "{} macros ({} uses)",
+                    exp.macros_discovered, exp.macro_invocations
+                ));
+            }
         }
         if extras.is_empty() {
             println!(
