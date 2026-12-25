@@ -56,6 +56,14 @@ impl<E: Environment> Policy<E> for RandomPolicy {
     }
 }
 
+/// Deterministic inverse-quadratic sampling weight for [`Environment::action_cost`].
+/// Keeps every legal action reachable (`>= 1`) while heavily favoring low-effort actions
+/// whenever an environment defines a cost gradient.
+pub fn action_parsimony_weight(cost: u32) -> u64 {
+    let denom = 2_u64.saturating_add(u64::from(cost.min(1000)));
+    (4096_u64 / denom.saturating_mul(denom)).max(1)
+}
+
 /// Temporally coherent random policy that holds a chosen action for a bounded
 /// random burst before switching. Avoids Brownian-motion stalling in spatial
 /// and real-time games while degrading to [`RandomPolicy`] when
@@ -63,7 +71,9 @@ impl<E: Environment> Policy<E> for RandomPolicy {
 #[derive(Clone, Debug)]
 pub struct StickyRandomPolicy<A> {
     hold_steps_max: usize,
+    cost_weighted: bool,
     held_action: Option<A>,
+    held_cost: u32,
     remaining_steps: usize,
 }
 
@@ -72,14 +82,64 @@ impl<A> StickyRandomPolicy<A> {
         assert!(hold_steps_max > 0, "hold_steps_max must be positive");
         Self {
             hold_steps_max,
+            cost_weighted: false,
             held_action: None,
+            held_cost: 0,
             remaining_steps: 0,
         }
+    }
+
+    /// Creates a sticky policy that weights legal actions inversely by
+    /// [`Environment::action_cost`] and cuts a held burst short if its action
+    /// becomes more expensive mid-burst (for example, attacking after a target
+    /// leaves range).
+    pub fn cost_weighted(hold_steps_max: usize) -> Self {
+        Self::new(hold_steps_max).with_cost_weighting(true)
+    }
+
+    pub fn with_cost_weighting(mut self, enabled: bool) -> Self {
+        self.cost_weighted = enabled;
+        self
     }
 
     pub fn hold_steps_max(&self) -> usize {
         self.hold_steps_max
     }
+
+    pub fn is_cost_weighted(&self) -> bool {
+        self.cost_weighted
+    }
+}
+
+fn pick_sticky_index<E: Environment>(
+    env: &E,
+    actions: &[E::Action],
+    cost_weighted: bool,
+    rng: &mut SeedRng,
+) -> usize {
+    if !cost_weighted || actions.len() <= 1 {
+        return rng.next_usize(actions.len());
+    }
+    let first_cost = env.action_cost(&actions[0]);
+    if actions[1..]
+        .iter()
+        .all(|a| env.action_cost(a) == first_cost)
+    {
+        return rng.next_usize(actions.len());
+    }
+    let total_weight: u64 = actions
+        .iter()
+        .map(|a| action_parsimony_weight(env.action_cost(a)))
+        .sum();
+    let mut pick = rng.next_u64() % total_weight;
+    for (idx, action) in actions.iter().enumerate() {
+        let weight = action_parsimony_weight(env.action_cost(action));
+        if pick < weight {
+            return idx;
+        }
+        pick -= weight;
+    }
+    actions.len() - 1
 }
 
 impl<E: Environment> Policy<E> for StickyRandomPolicy<E::Action>
@@ -88,23 +148,30 @@ where
 {
     fn on_episode_start(&mut self, _seed: u64) {
         self.held_action = None;
+        self.held_cost = 0;
         self.remaining_steps = 0;
     }
 
-    fn select_action(&mut self, _env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
+    fn select_action(&mut self, env: &E, actions: &[E::Action], rng: &mut SeedRng) -> usize {
         debug_assert!(!actions.is_empty(), "actions must not be empty");
         if self.hold_steps_max == 1 {
-            return rng.next_usize(actions.len());
+            return pick_sticky_index(env, actions, self.cost_weighted, rng);
         }
         if self.remaining_steps > 0
             && let Some(ref held) = self.held_action
             && let Some(index) = actions.iter().position(|action| action == held)
+            && (!self.cost_weighted || env.action_cost(&actions[index]) <= self.held_cost)
         {
             self.remaining_steps -= 1;
             return index;
         }
-        let index = rng.next_usize(actions.len());
+        let index = pick_sticky_index(env, actions, self.cost_weighted, rng);
         self.held_action = Some(actions[index].clone());
+        self.held_cost = if self.cost_weighted {
+            env.action_cost(&actions[index])
+        } else {
+            0
+        };
         let burst_steps = 1 + rng.next_usize(self.hold_steps_max);
         self.remaining_steps = burst_steps - 1;
         index

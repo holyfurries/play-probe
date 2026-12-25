@@ -1465,3 +1465,190 @@ fn lookahead_and_witnesses_prefer_parsimonious_actions_when_outcomes_tie() {
     assert_eq!(witness.actions[4], Act::WalkDoor);
     assert_eq!(witness.action_cost, 5);
 }
+
+#[test]
+fn multi_step_lookahead_and_cost_weighted_sticky_stop_attacking_once_cost_spikes() {
+    use play_probe_core::{Assertions, Policy, SeedRng, Snapshot};
+    use play_probe_policies::StickyRandomPolicy;
+    use play_probe_policies::explore::{ExploreConfig, explore, explore_snapshotted};
+
+    #[derive(Clone, Debug)]
+    struct DynamicCostEnv {
+        steps: usize,
+        enemy_alive: bool,
+        door_entered: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Idle,
+        WalkDoor,
+        Attack,
+        Skill,
+    }
+
+    impl Environment for DynamicCostEnv {
+        type Action = Act;
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                steps: 0,
+                enemy_alive: true,
+                door_entered: false,
+            }
+        }
+        fn legal_actions(&self, out: &mut Vec<Act>) {
+            out.push(Act::Idle);
+            out.push(Act::WalkDoor);
+            out.push(Act::Attack);
+            out.push(Act::Skill);
+        }
+        fn action_cost(&self, action: &Act) -> u32 {
+            match *action {
+                Act::Idle => 0,
+                Act::WalkDoor => 1,
+                Act::Attack => {
+                    if self.enemy_alive {
+                        3
+                    } else {
+                        24
+                    }
+                }
+                Act::Skill => {
+                    if self.enemy_alive {
+                        4
+                    } else {
+                        28
+                    }
+                }
+            }
+        }
+        fn step(&mut self, action: &Act) {
+            if self.enemy_alive && *action == Act::Attack {
+                self.enemy_alive = false;
+            } else if !self.enemy_alive && self.steps >= 4 && *action == Act::WalkDoor {
+                self.door_entered = true;
+            }
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.door_entered || self.steps >= 8
+        }
+        fn score(&self) -> f64 {
+            let mut s = 0.0;
+            if !self.enemy_alive {
+                s += 100.0;
+            }
+            if self.door_entered {
+                s += 500.0;
+            }
+            s
+        }
+        fn coverage_cell(&self) -> Option<u64> {
+            Some(u64::from(!self.enemy_alive) | (u64::from(self.door_entered) << 1))
+        }
+        fn state_hash(&self) -> u64 {
+            ((self.steps as u64) << 4)
+                | (u64::from(!self.enemy_alive) << 1)
+                | u64::from(self.door_entered)
+        }
+    }
+
+    impl Snapshot for DynamicCostEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    // Even with a 4-step lookahead horizon, held_lookahead cancels immediately after step 0
+    // kills the enemy (action_cost jumps from 3 -> 24 and coverage_cell changes), so steps 1..4
+    // choose Idle instead of continuing to attack an empty room.
+    let cfg = ExploreConfig {
+        seed_start: 0,
+        seed_count: 2,
+        max_steps_per_episode: 8,
+        branches: 24,
+        branch_steps: 8,
+        wave_size: 8,
+        max_cells: 16,
+        checkpoint_interval: 2,
+        max_hold_steps: 4,
+        swarm: false,
+        fault_bits: 0,
+        lookahead_samples: 4,
+        lookahead_horizon: 4,
+        lookahead_percent: 100,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+    let check = |env: &DynamicCostEnv, a: &mut Assertions| {
+        a.sometimes("entered_door", env.door_entered);
+    };
+    let prefix = explore::<DynamicCostEnv, _>(&cfg, check).unwrap();
+    let snap = explore_snapshotted::<DynamicCostEnv, _>(&cfg, check).unwrap();
+    assert_eq!(prefix.cells.len(), snap.cells.len());
+    let witness = &snap.milestone_witnesses["entered_door"];
+    assert_eq!(witness.actions[0], Act::Attack);
+    assert!(
+        witness.actions[1..4].iter().all(|a| *a == Act::Idle),
+        "expected held lookahead to cancel after enemy death, got {:?}",
+        witness.actions
+    );
+    assert_eq!(witness.actions[4], Act::WalkDoor);
+    assert_eq!(witness.action_cost, 4);
+
+    // Cost-weighted StickyRandomPolicy heavily prefers Idle/WalkDoor in an empty room and
+    // breaks any held Attack burst immediately when Attack's cost jumps from 3 -> 24.
+    let mut empty_env = DynamicCostEnv::from_seed(0);
+    empty_env.enemy_alive = false;
+    let mut actions = Vec::new();
+    empty_env.legal_actions(&mut actions);
+    let mut calm = StickyRandomPolicy::cost_weighted(1);
+    let mut rng = SeedRng::new(42);
+    let mut attacks = 0_usize;
+    for _ in 0..400 {
+        let idx = calm.select_action(&empty_env, &actions, &mut rng);
+        if matches!(actions[idx], Act::Attack | Act::Skill) {
+            attacks += 1;
+        }
+    }
+    assert!(
+        attacks < 20,
+        "expected cost-weighted sticky to rarely pick high-cost attacks in an empty room, got {attacks}/400"
+    );
+
+    // Verify burst cancellation when action cost spikes mid-burst.
+    let mut env = DynamicCostEnv::from_seed(0);
+    let mut sticky = StickyRandomPolicy::cost_weighted(8);
+    let mut rng = SeedRng::new(7);
+    let mut picked_attack = false;
+    for _ in 0..64 {
+        let idx = sticky.select_action(&env, &actions, &mut rng);
+        if actions[idx] == Act::Attack {
+            picked_attack = true;
+            env.enemy_alive = false;
+            // Next selection must re-sample instead of holding Attack across 7 more steps.
+            let mut consecutive_empty_attacks = 0_usize;
+            for _ in 0..6 {
+                let next_idx = sticky.select_action(&env, &actions, &mut rng);
+                if actions[next_idx] == Act::Attack {
+                    consecutive_empty_attacks += 1;
+                } else {
+                    break;
+                }
+            }
+            assert!(
+                consecutive_empty_attacks < 3,
+                "expected burst to break when Attack cost spiked"
+            );
+            break;
+        }
+    }
+    assert!(
+        picked_attack,
+        "should still sample Attack while enemy is alive"
+    );
+}

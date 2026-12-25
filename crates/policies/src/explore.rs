@@ -19,7 +19,7 @@ use play_probe_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::StickyRandomPolicy;
+use crate::{StickyRandomPolicy, action_parsimony_weight};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExploreError {
@@ -331,8 +331,15 @@ pub struct CorpusStats {
 /// Strategy arm scheduled by the wave-level UCB1 exploration portfolio bandit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StrategyKind {
-    Sticky { hold_steps_max: usize, swarm: bool },
-    Lookahead { horizon: usize },
+    Sticky {
+        hold_steps_max: usize,
+        swarm: bool,
+        #[serde(default)]
+        parsimonious: bool,
+    },
+    Lookahead {
+        horizon: usize,
+    },
 }
 
 /// Cumulative discovery yield for one exploration strategy arm.
@@ -448,6 +455,7 @@ struct BranchTask<A, S> {
     prefix_temporal: BTreeMap<String, TemporalState>,
     prefix_snapshot: Option<S>,
     hold_steps_max: usize,
+    parsimonious: bool,
     swarm_mask: u64,
     use_lookahead: bool,
     lookahead_horizon: usize,
@@ -518,9 +526,10 @@ where
         config,
         corpus,
         true,
+        true,
         &PrefixOnly,
         &E::from_seed_with_faults,
-        &StickyRandomPolicy::new,
+        &|hold, parsimonious| StickyRandomPolicy::new(hold).with_cost_weighting(parsimonious),
         &check,
     )
 }
@@ -545,9 +554,10 @@ where
         config,
         &[],
         false,
+        false,
         &PrefixOnly,
         &start,
-        &policy_factory,
+        &|hold, _| policy_factory(hold),
         &check,
     )
 }
@@ -585,9 +595,10 @@ where
         config,
         corpus,
         true,
+        true,
         &SnapshotFastPath,
         &E::from_seed_with_faults,
-        &StickyRandomPolicy::new,
+        &|hold, parsimonious| StickyRandomPolicy::new(hold).with_cost_weighting(parsimonious),
         &check,
     )
 }
@@ -611,9 +622,10 @@ where
         config,
         &[],
         false,
+        false,
         &SnapshotFastPath,
         &start,
-        &policy_factory,
+        &|hold, _| policy_factory(hold),
         &check,
     )
 }
@@ -736,6 +748,7 @@ fn run_explore_loop<E, P, R, S, PF, F>(
     config: &ExploreConfig,
     corpus: &[CorpusTrace<E::Action>],
     reuse_via_reset: bool,
+    include_parsimonious_arms: bool,
     rewind: &R,
     start: &S,
     policy_factory: &PF,
@@ -747,13 +760,13 @@ where
     P: Policy<E>,
     R: RewindOps<E>,
     S: Fn(u64, u64) -> E + Sync,
-    PF: Fn(usize) -> P + Sync,
+    PF: Fn(usize, bool) -> P + Sync,
     F: Fn(&E, &mut Assertions) + Sync,
 {
     config.assert_valid();
 
     let started_at = Instant::now();
-    let mut bandit = StrategyBandit::from_config(config);
+    let mut bandit = StrategyBandit::from_config(config, include_parsimonious_arms);
     let mut archive: BTreeMap<CellKey, ArchiveCell<E::Action>> = BTreeMap::new();
     let mut snapshots: BTreeMap<CellKey, R::Snap> = BTreeMap::new();
     let mut milestone_witnesses: BTreeMap<String, MilestoneWitness<E::Action>> = BTreeMap::new();
@@ -825,13 +838,20 @@ where
                 && (((branch_index + 1) * pct) / 100 > (branch_index * pct) / 100);
             let is_fresh_slot = branch_index.is_multiple_of(4);
             let (strategy_idx, strategy_kind) = bandit.select(use_lookahead, !is_fresh_slot);
-            let (hold_steps_max, swarm_enabled, lookahead_horizon) = match strategy_kind {
-                StrategyKind::Sticky {
-                    hold_steps_max,
-                    swarm,
-                } => (hold_steps_max, swarm, config.lookahead_horizon),
-                StrategyKind::Lookahead { horizon } => (1, false, horizon),
-            };
+            let (hold_steps_max, swarm_enabled, parsimonious, lookahead_horizon) =
+                match strategy_kind {
+                    StrategyKind::Sticky {
+                        hold_steps_max,
+                        swarm,
+                        parsimonious,
+                    } => (
+                        hold_steps_max,
+                        swarm,
+                        parsimonious,
+                        config.lookahead_horizon,
+                    ),
+                    StrategyKind::Lookahead { horizon } => (1, false, false, horizon),
+                };
             let target_guidance = if use_lookahead {
                 let slot_idx = lookahead_counter;
                 lookahead_counter += 1;
@@ -914,6 +934,7 @@ where
                         prefix_temporal: cell.temporal.clone(),
                         prefix_snapshot: snapshots.get(&key).cloned(),
                         hold_steps_max,
+                        parsimonious,
                         swarm_mask,
                         use_lookahead,
                         lookahead_horizon,
@@ -943,6 +964,7 @@ where
                         prefix_temporal: BTreeMap::new(),
                         prefix_snapshot: None,
                         hold_steps_max,
+                        parsimonious,
                         swarm_mask,
                         use_lookahead,
                         lookahead_horizon,
@@ -1322,7 +1344,7 @@ where
     P: Policy<E>,
     R: RewindOps<E>,
     S: Fn(u64, u64) -> E + Sync,
-    PF: Fn(usize) -> P + Sync,
+    PF: Fn(usize, bool) -> P + Sync,
     F: Fn(&E, &mut Assertions) + Sync,
 {
     let workers = config.workers.min(tasks.len()).max(1);
@@ -1407,7 +1429,7 @@ where
     P: Policy<E>,
     R: RewindOps<E>,
     S: Fn(u64, u64) -> E,
-    PF: Fn(usize) -> P,
+    PF: Fn(usize, bool) -> P,
     F: Fn(&E, &mut Assertions),
 {
     let mut assertions = Assertions::default();
@@ -1539,7 +1561,7 @@ where
             ^ (task.branch_index as u64).wrapping_mul(0xa076_1d64_78bd_642f)
             ^ 0xe703_7ed1_a0b4_28db,
     );
-    let mut policy = policy_factory(task.hold_steps_max);
+    let mut policy = policy_factory(task.hold_steps_max, task.parsimonious);
     policy.on_episode_start(task.seed);
 
     let mut fault_schedule = task.prefix_fault_schedule.clone();
@@ -1555,7 +1577,7 @@ where
     let mut new_steps = 0_u64;
     let mut lookahead_probes = 0_u64;
     let mut last_archived_step = None;
-    let mut held_lookahead: Option<(E::Action, usize)> = None;
+    let mut held_lookahead: Option<(E::Action, usize, u32, Option<u64>)> = None;
 
     for step_offset in 0..suffix_budget {
         if env.is_terminal() {
@@ -1598,12 +1620,14 @@ where
         };
 
         let chosen = if task.use_lookahead && config.lookahead_samples > 0 {
-            if let Some((act, rem)) = held_lookahead.take()
+            if let Some((act, rem, committed_cost, committed_cell)) = held_lookahead.take()
                 && rem > 0
                 && menu.contains(&act)
+                && env.action_cost(&act) <= committed_cost
+                && env.coverage_cell() == committed_cell
             {
                 if rem > 1 {
-                    held_lookahead = Some((act.clone(), rem - 1));
+                    held_lookahead = Some((act.clone(), rem - 1, committed_cost, committed_cell));
                 }
                 act
             } else {
@@ -1631,7 +1655,14 @@ where
                 lookahead_probes += probes;
                 replayed_steps += extra_replays;
                 if rollout_steps > 1 {
-                    held_lookahead = Some((selected.clone(), rollout_steps - 1));
+                    let committed_cost = env.action_cost(&selected);
+                    let committed_cell = env.coverage_cell();
+                    held_lookahead = Some((
+                        selected.clone(),
+                        rollout_steps - 1,
+                        committed_cost,
+                        committed_cell,
+                    ));
                 }
                 selected
             }
@@ -1678,7 +1709,7 @@ where
             &mut guidance_witnesses,
         );
 
-        if has_always_failure(&assertions) {
+        if milestone_hit_now || has_always_failure(&assertions) {
             held_lookahead = None;
         }
 
@@ -1761,7 +1792,7 @@ struct ProbeRank {
     primary_best_delta: f64,
     primary_latest_delta: f64,
     score_delta: f64,
-    action_cost: u32,
+    action_cost: u64,
 }
 
 impl ProbeRank {
@@ -1858,7 +1889,25 @@ where
         0
     };
     for i in shuffle_start..sample_count {
-        let j = i + rng.next_usize(indices.len() - i);
+        let j = if has_cost_gradient {
+            let total_weight: u64 = indices[i..]
+                .iter()
+                .map(|&idx| action_parsimony_weight(env.action_cost(&menu[idx])))
+                .sum();
+            let mut pick = rng.next_u64() % total_weight;
+            let mut chosen_pos = indices.len() - 1;
+            for (offset, &idx) in indices[i..].iter().enumerate() {
+                let weight = action_parsimony_weight(env.action_cost(&menu[idx]));
+                if pick < weight {
+                    chosen_pos = i + offset;
+                    break;
+                }
+                pick -= weight;
+            }
+            chosen_pos
+        } else {
+            i + rng.next_usize(indices.len() - i)
+        };
         indices.swap(i, j);
     }
     if sample_count <= 1 {
@@ -1876,7 +1925,7 @@ where
 
     for &cand_idx in &indices[..sample_count] {
         let action = &menu[cand_idx];
-        let action_cost = env.action_cost(action);
+        let mut rollout_action_cost = 0_u64;
         let mut probe_assertions = Assertions::default();
         probe_assertions.restore_temporal(assertions.temporal());
         let mut steps_taken = 0_usize;
@@ -1893,6 +1942,8 @@ where
                     break;
                 }
             }
+            rollout_action_cost =
+                rollout_action_cost.saturating_add(u64::from(env.action_cost(action)));
             env.step(action);
             steps_taken += 1;
             probe_assertions.at_step(committed_actions.len() + steps_taken);
@@ -1945,7 +1996,7 @@ where
             primary_best_delta,
             primary_latest_delta,
             score_delta,
-            action_cost,
+            action_cost: rollout_action_cost,
         };
         if best_rank.is_none_or(|cur| rank.cmp_total(&cur) == std::cmp::Ordering::Greater) {
             best_rank = Some(rank);
@@ -2038,7 +2089,7 @@ struct StrategyBandit {
 }
 
 impl StrategyBandit {
-    fn from_config(config: &ExploreConfig) -> Self {
+    fn from_config(config: &ExploreConfig, include_parsimonious: bool) -> Self {
         let mut arms = Vec::new();
         for hold in build_hold_portfolio(config.max_hold_steps) {
             arms.push(StrategyArmStats {
@@ -2046,6 +2097,7 @@ impl StrategyBandit {
                 kind: StrategyKind::Sticky {
                     hold_steps_max: hold,
                     swarm: false,
+                    parsimonious: false,
                 },
                 pulls: 0,
                 discoveries: 0,
@@ -2060,6 +2112,28 @@ impl StrategyBandit {
                     kind: StrategyKind::Sticky {
                         hold_steps_max: hold,
                         swarm: true,
+                        parsimonious: false,
+                    },
+                    pulls: 0,
+                    discoveries: 0,
+                    milestones: 0,
+                    guidance_gains: 0,
+                    failures: 0,
+                    reward_sum: 0.0,
+                });
+            }
+        }
+        if include_parsimonious {
+            let mut calm_holds = vec![1_usize, config.max_hold_steps];
+            calm_holds.sort_unstable();
+            calm_holds.dedup();
+            for hold in calm_holds {
+                arms.push(StrategyArmStats {
+                    name: format!("sticky-h{hold}+calm"),
+                    kind: StrategyKind::Sticky {
+                        hold_steps_max: hold,
+                        swarm: false,
+                        parsimonious: true,
                     },
                     pulls: 0,
                     discoveries: 0,
