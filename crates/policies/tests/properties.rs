@@ -1104,6 +1104,7 @@ fn corpus_resumption_truncates_illegal_suffix_and_honors_stop_on_fail_and_durati
     let corpus = [CorpusTrace {
         seed: 2,
         fault_mask: 0,
+        fault_schedule: Vec::new(),
         actions: vec![DeltaAction(1), DeltaAction(1), DeltaAction(99)],
     }];
 
@@ -1185,4 +1186,154 @@ fn corpus_resumption_truncates_illegal_suffix_and_honors_stop_on_fail_and_durati
     .unwrap();
     assert!(timed.waves_run >= 1);
     assert!(timed.branches_run < 100_000);
+}
+
+#[test]
+fn dynamic_nemesis_faults_replay_and_match_across_snapshots_and_workers() {
+    use play_probe_core::{Assertions, FaultSpec, Snapshot, replay_checked_with_schedule};
+    use play_probe_policies::explore::{ExploreConfig, explore, explore_snapshotted};
+
+    const FAULT_NEMESIS: u64 = 1 << 0;
+
+    #[derive(Clone, Debug)]
+    struct NemesisEnv {
+        room: u8,
+        steps: usize,
+        fault_mask: u64,
+        crashed: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Stay,
+        Advance,
+    }
+
+    impl Environment for NemesisEnv {
+        type Action = Act;
+        fn from_seed(seed: u64) -> Self {
+            Self::from_seed_with_faults(seed, 0)
+        }
+        fn from_seed_with_faults(_seed: u64, fault_mask: u64) -> Self {
+            Self {
+                room: 0,
+                steps: 0,
+                fault_mask,
+                crashed: false,
+            }
+        }
+        fn fault_catalog() -> Vec<FaultSpec> {
+            vec![FaultSpec::dynamic_fault(0, "mid_run_lag")]
+        }
+        fn set_fault_mask(&mut self, fault_mask: u64) -> bool {
+            self.fault_mask = fault_mask;
+            true
+        }
+        fn legal_actions(&self, out: &mut Vec<Act>) {
+            out.push(Act::Stay);
+            out.push(Act::Advance);
+        }
+        fn step(&mut self, action: &Act) {
+            if *action == Act::Advance {
+                // Static fault from tick 0 blocks room progression; only mid-run nemesis
+                // injected *after* reaching room >= 2 triggers the crash.
+                if (self.fault_mask & FAULT_NEMESIS) == 0 {
+                    self.room = self.room.saturating_add(1);
+                } else if self.room >= 2 {
+                    self.crashed = true;
+                }
+            }
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.crashed || self.steps >= 14
+        }
+        fn score(&self) -> f64 {
+            f64::from(self.room)
+        }
+        fn coverage_cell(&self) -> Option<u64> {
+            Some(u64::from(self.room))
+        }
+        fn state_hash(&self) -> u64 {
+            (u64::from(self.room) << 16)
+                ^ ((self.steps as u64) << 4)
+                ^ (self.fault_mask << 1)
+                ^ u64::from(self.crashed)
+        }
+    }
+
+    impl Snapshot for NemesisEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let check = |env: &NemesisEnv, a: &mut Assertions| {
+        a.always("no_late_crash", !env.crashed);
+        a.sometimes("reached_room_2", env.room >= 2);
+        a.maximize("room_depth", f64::from(env.room));
+    };
+
+    let cfg = ExploreConfig {
+        seed_start: 0,
+        seed_count: 4,
+        max_steps_per_episode: 14,
+        branches: 48,
+        branch_steps: 6,
+        wave_size: 8,
+        max_cells: 32,
+        checkpoint_interval: 2,
+        max_hold_steps: 2,
+        swarm: false,
+        fault_bits: 0,
+        dynamic_fault_bits: FAULT_NEMESIS,
+        lookahead_samples: 2,
+        lookahead_horizon: 2,
+        lookahead_percent: 25,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+
+    let prefix_1 = explore::<NemesisEnv, _>(&cfg, check).unwrap();
+    let snap_1 = explore_snapshotted::<NemesisEnv, _>(&cfg, check).unwrap();
+    let snap_2 =
+        explore_snapshotted::<NemesisEnv, _>(&ExploreConfig { workers: 2, ..cfg }, check).unwrap();
+
+    assert!(snap_1.nemesis_injections > 0);
+    assert!(!snap_1.failing_traces.is_empty());
+    assert_eq!(prefix_1.nemesis_injections, snap_1.nemesis_injections);
+    assert_eq!(snap_2.nemesis_injections, snap_1.nemesis_injections);
+    assert_eq!(prefix_1.failing_traces.len(), snap_1.failing_traces.len());
+    assert_eq!(snap_2.failing_traces.len(), snap_1.failing_traces.len());
+    assert_eq!(prefix_1.cells.len(), snap_1.cells.len());
+    assert_eq!(snap_2.cells.len(), snap_1.cells.len());
+    for (a, b) in prefix_1.episodes.iter().zip(snap_1.episodes.iter()) {
+        assert_eq!(a.final_hash, b.final_hash);
+        assert_eq!(a.fault_schedule, b.fault_schedule);
+        assert_eq!(a.failures, b.failures);
+    }
+
+    // Every failing episode with a mid-run fault schedule replays cleanly from tick 0.
+    let mut check_mut = check;
+    let failing_ep = snap_1
+        .episodes
+        .iter()
+        .find(|e| !e.failures.is_empty())
+        .expect("nemesis must trigger late-room crash");
+    assert_eq!(failing_ep.fault_mask, 0);
+    assert!(!failing_ep.fault_schedule.is_empty());
+    let replayed = replay_checked_with_schedule::<NemesisEnv, _>(
+        failing_ep.trace.seed,
+        failing_ep.fault_mask,
+        &failing_ep.fault_schedule,
+        &failing_ep.trace.actions,
+        &mut check_mut,
+    );
+    assert!(replayed.illegal_action_at_step.is_none());
+    assert_eq!(replayed.failed_assertions, vec!["no_late_crash".to_owned()]);
+    assert_eq!(replayed.final_hash, failing_ep.final_hash);
 }

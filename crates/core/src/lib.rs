@@ -37,6 +37,44 @@ impl SeedRng {
     }
 }
 
+/// Descriptor for one deterministic fault-injection bit exposed by an [`Environment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultSpec {
+    pub bit: u8,
+    pub name: &'static str,
+    /// Whether this fault bit may be toggled mid-episode via [`Environment::set_fault_mask`].
+    pub dynamic: bool,
+}
+
+impl FaultSpec {
+    pub const fn static_fault(bit: u8, name: &'static str) -> Self {
+        Self {
+            bit,
+            name,
+            dynamic: false,
+        }
+    }
+
+    pub const fn dynamic_fault(bit: u8, name: &'static str) -> Self {
+        Self {
+            bit,
+            name,
+            dynamic: true,
+        }
+    }
+
+    pub const fn mask(self) -> u64 {
+        if self.bit < 64 { 1_u64 << self.bit } else { 0 }
+    }
+}
+
+/// Deterministic mid-episode fault-mask transition applied right before decision `step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FaultChange {
+    pub step: usize,
+    pub fault_mask: u64,
+}
+
 /// Deterministic game or simulation environment under test.
 pub trait Environment: Sized {
     type Action: Clone + Debug;
@@ -46,6 +84,15 @@ pub trait Environment: Sized {
     /// Zero means normal fault-free execution.
     fn from_seed_with_faults(seed: u64, _fault_mask: u64) -> Self {
         Self::from_seed(seed)
+    }
+    /// Optional catalog of named deterministic fault-injection bits exposed by this environment.
+    fn fault_catalog() -> Vec<FaultSpec> {
+        Vec::new()
+    }
+    /// Optional mid-episode fault-mask update (Antithesis-style nemesis injection).
+    /// Return `true` if `fault_mask` was applied live, or `false` (default) if faults are fixed at start.
+    fn set_fault_mask(&mut self, _fault_mask: u64) -> bool {
+        false
     }
     /// Reset this environment in place to `(seed, fault_mask)`.
     /// Defaults to rebuilding via `from_seed_with_faults`, while heavy
@@ -107,6 +154,8 @@ pub struct Episode<A> {
     pub trace: Trace<A>,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub outcome: Outcome,
     pub reason: Option<String>,
     pub metrics: BTreeMap<String, f64>,
@@ -122,6 +171,13 @@ pub struct Episode<A> {
     pub final_hash: u64,
 }
 impl<A> Episode<A> {
+    /// Union of the starting `fault_mask` and every mid-episode fault transition.
+    pub fn effective_fault_mask(&self) -> u64 {
+        self.fault_schedule
+            .iter()
+            .fold(self.fault_mask, |acc, change| acc | change.fault_mask)
+    }
+
     pub fn finish<E: Environment<Action = A>>(
         env: &E,
         seed: u64,
@@ -129,13 +185,33 @@ impl<A> Episode<A> {
         assertions: &Assertions,
         limit: usize,
     ) -> Self {
-        Self::finish_with_faults(env, seed, 0, actions, assertions, limit)
+        Self::finish_with_schedule(env, seed, 0, Vec::new(), actions, assertions, limit)
     }
 
     pub fn finish_with_faults<E: Environment<Action = A>>(
         env: &E,
         seed: u64,
         fault_mask: u64,
+        actions: Vec<A>,
+        assertions: &Assertions,
+        limit: usize,
+    ) -> Self {
+        Self::finish_with_schedule(
+            env,
+            seed,
+            fault_mask,
+            Vec::new(),
+            actions,
+            assertions,
+            limit,
+        )
+    }
+
+    pub fn finish_with_schedule<E: Environment<Action = A>>(
+        env: &E,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: Vec<FaultChange>,
         actions: Vec<A>,
         assertions: &Assertions,
         limit: usize,
@@ -167,6 +243,7 @@ impl<A> Episode<A> {
                 terminal_score: env.score(),
             },
             fault_mask,
+            fault_schedule,
             outcome,
             reason: env.end_reason(),
             metrics: env.metrics(),
@@ -1210,12 +1287,73 @@ where
     E::Action: PartialEq,
     F: FnMut(&E, &mut Assertions),
 {
+    replay_checked_with_schedule::<E, F>(seed, fault_mask, &[], actions, check)
+}
+
+/// Apply all mid-episode fault transitions scheduled right before decision `step`.
+/// Returns `false` if the environment rejects any transition.
+pub fn apply_fault_changes_at_step<E: Environment>(
+    env: &mut E,
+    schedule: &[FaultChange],
+    step: usize,
+) -> bool {
+    for change in schedule {
+        if change.step == step && !env.set_fault_mask(change.fault_mask) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Replays a recorded action sequence with optional mid-episode [`FaultChange`]
+/// transitions applied right before each scheduled decision step.
+pub fn replay_checked_with_schedule<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    check: &mut F,
+) -> ReplayOutcome<E::Action>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
     let mut env = E::from_seed_with_faults(seed, fault_mask);
+    replay_checked_on_env(
+        &mut env,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        check,
+        false,
+    )
+}
+
+fn replay_checked_on_env<E, F>(
+    env: &mut E,
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    check: &mut F,
+    do_reset: bool,
+) -> ReplayOutcome<E::Action>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    if do_reset {
+        env.reset(seed, fault_mask);
+    }
     let mut assertions = Assertions::default();
     let mut legal = Vec::new();
     let mut executed = Vec::with_capacity(actions.len());
 
-    check(&env, &mut assertions);
+    assertions.at_step(0);
+    check(env, &mut assertions);
     let mut failed = always_failure_names(&assertions);
     if !failed.is_empty() {
         return ReplayOutcome {
@@ -1235,6 +1373,21 @@ where
     for (idx, action) in actions.iter().enumerate() {
         if env.is_terminal() {
             break;
+        }
+        if !apply_fault_changes_at_step(env, fault_schedule, idx) {
+            let steps = executed.len();
+            return ReplayOutcome {
+                trace: Trace {
+                    seed,
+                    actions: executed,
+                    terminal_score: env.score(),
+                    steps,
+                },
+                first_failing_step: None,
+                failed_assertions: Vec::new(),
+                illegal_action_at_step: Some(idx + 1),
+                final_hash: env.state_hash(),
+            };
         }
         legal.clear();
         env.legal_actions(&mut legal);
@@ -1256,7 +1409,7 @@ where
         env.step(action);
         executed.push(action.clone());
         assertions.at_step(executed.len());
-        check(&env, &mut assertions);
+        check(env, &mut assertions);
         failed = always_failure_names(&assertions);
         if !failed.is_empty() {
             let steps = executed.len();
@@ -1436,6 +1589,713 @@ pub struct DivergenceReport<A> {
     pub steps_scanned: usize,
 }
 
+/// Result of multi-stage failure minimization (fault stripping, chunk deletion,
+/// and canonical action simplification).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinimizedFailure<A> {
+    pub trace: Trace<A>,
+    pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
+    pub first_failing_step: usize,
+    pub failed_assertions: Vec<String>,
+    pub final_hash: u64,
+    pub simplified_actions: usize,
+}
+
+fn remap_schedule_after_delete(
+    schedule: &[FaultChange],
+    start: usize,
+    end: usize,
+    new_len: usize,
+) -> Vec<FaultChange> {
+    let removed = end.saturating_sub(start);
+    let mut out: Vec<FaultChange> = Vec::with_capacity(schedule.len());
+    for &change in schedule {
+        let mapped = if change.step < start {
+            change.step
+        } else if change.step >= end {
+            change.step - removed
+        } else {
+            start
+        };
+        if mapped >= new_len {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.step == mapped
+        {
+            last.fault_mask = change.fault_mask;
+        } else {
+            out.push(FaultChange {
+                step: mapped,
+                fault_mask: change.fault_mask,
+            });
+        }
+    }
+    out
+}
+
+fn trim_schedule(schedule: &[FaultChange], max_steps: usize) -> Vec<FaultChange> {
+    schedule
+        .iter()
+        .copied()
+        .filter(|c| c.step < max_steps)
+        .collect()
+}
+
+fn compute_canonical_flags<E: Environment>(
+    env: &mut E,
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+) -> Vec<bool>
+where
+    E::Action: PartialEq,
+{
+    env.reset(seed, fault_mask);
+    let mut legal = Vec::new();
+    let mut flags = Vec::with_capacity(actions.len());
+    for (idx, act) in actions.iter().enumerate() {
+        if env.is_terminal() || !apply_fault_changes_at_step(env, fault_schedule, idx) {
+            flags.push(true);
+            break;
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        flags.push(legal.first().is_some_and(|first| first == act));
+        if !legal.contains(act) {
+            break;
+        }
+        env.step(act);
+    }
+    flags.resize(actions.len(), true);
+    flags
+}
+
+trait MinRewind<E: Environment> {
+    type Snap;
+
+    fn capture_prefixes(
+        &self,
+        env: &mut E,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        check: &mut dyn FnMut(&E, &mut Assertions),
+    ) -> Vec<(Self::Snap, BTreeMap<String, TemporalState>)>;
+
+    fn restore(&self, env: &mut E, snap: &Self::Snap);
+
+    fn supported(&self) -> bool;
+}
+
+struct NoMinSnap;
+
+impl<E: Environment> MinRewind<E> for NoMinSnap {
+    type Snap = ();
+
+    fn capture_prefixes(
+        &self,
+        _env: &mut E,
+        _seed: u64,
+        _fault_mask: u64,
+        _fault_schedule: &[FaultChange],
+        _actions: &[E::Action],
+        _check: &mut dyn FnMut(&E, &mut Assertions),
+    ) -> Vec<(Self::Snap, BTreeMap<String, TemporalState>)> {
+        Vec::new()
+    }
+
+    fn restore(&self, _env: &mut E, _snap: &Self::Snap) {}
+
+    fn supported(&self) -> bool {
+        false
+    }
+}
+
+struct UseMinSnap;
+
+impl<E: Snapshot> MinRewind<E> for UseMinSnap {
+    type Snap = E::State;
+
+    fn capture_prefixes(
+        &self,
+        env: &mut E,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        check: &mut dyn FnMut(&E, &mut Assertions),
+    ) -> Vec<(Self::Snap, BTreeMap<String, TemporalState>)> {
+        env.reset(seed, fault_mask);
+        let mut assertions = Assertions::default();
+        assertions.at_step(0);
+        check(env, &mut assertions);
+        let mut snaps = Vec::with_capacity(actions.len());
+        for (idx, act) in actions.iter().enumerate() {
+            snaps.push((env.save_snapshot(), assertions.temporal().clone()));
+            if env.is_terminal() || !apply_fault_changes_at_step(env, fault_schedule, idx) {
+                break;
+            }
+            env.step(act);
+            assertions.at_step(idx + 1);
+            check(env, &mut assertions);
+        }
+        snaps
+    }
+
+    fn restore(&self, env: &mut E, snap: &Self::Snap) {
+        env.restore_snapshot(snap);
+    }
+
+    fn supported(&self) -> bool {
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_suffix_from_snap<E, R, F>(
+    env: &mut E,
+    rewind: &R,
+    prefix_snap: &(R::Snap, BTreeMap<String, TemporalState>),
+    seed: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    start: usize,
+    check: &mut F,
+) -> ReplayOutcome<E::Action>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    R: MinRewind<E>,
+    F: FnMut(&E, &mut Assertions),
+{
+    rewind.restore(env, &prefix_snap.0);
+    let mut assertions = Assertions::default();
+    assertions.restore_temporal(&prefix_snap.1);
+    let mut legal = Vec::new();
+    let mut executed = Vec::with_capacity(actions.len());
+    executed.extend_from_slice(&actions[..start]);
+
+    for (offset, action) in actions[start..].iter().enumerate() {
+        let idx = start + offset;
+        if env.is_terminal() {
+            break;
+        }
+        if !apply_fault_changes_at_step(env, fault_schedule, idx) {
+            let steps = executed.len();
+            return ReplayOutcome {
+                trace: Trace {
+                    seed,
+                    actions: executed,
+                    terminal_score: env.score(),
+                    steps,
+                },
+                first_failing_step: None,
+                failed_assertions: Vec::new(),
+                illegal_action_at_step: Some(idx + 1),
+                final_hash: env.state_hash(),
+            };
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        if !legal.contains(action) {
+            let steps = executed.len();
+            return ReplayOutcome {
+                trace: Trace {
+                    seed,
+                    actions: executed,
+                    terminal_score: env.score(),
+                    steps,
+                },
+                first_failing_step: None,
+                failed_assertions: Vec::new(),
+                illegal_action_at_step: Some(idx + 1),
+                final_hash: env.state_hash(),
+            };
+        }
+        env.step(action);
+        executed.push(action.clone());
+        assertions.at_step(executed.len());
+        check(env, &mut assertions);
+        let failed = always_failure_names(&assertions);
+        if !failed.is_empty() {
+            let steps = executed.len();
+            return ReplayOutcome {
+                trace: Trace {
+                    seed,
+                    actions: executed,
+                    terminal_score: env.score(),
+                    steps,
+                },
+                first_failing_step: Some(idx + 1),
+                failed_assertions: failed,
+                illegal_action_at_step: None,
+                final_hash: env.state_hash(),
+            };
+        }
+    }
+
+    let steps = executed.len();
+    ReplayOutcome {
+        trace: Trace {
+            seed,
+            actions: executed,
+            terminal_score: env.score(),
+            steps,
+        },
+        first_failing_step: None,
+        failed_assertions: Vec::new(),
+        illegal_action_at_step: None,
+        final_hash: env.state_hash(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_simplify_window<E, R, F>(
+    env: &mut E,
+    rewind: &R,
+    prefix_snaps: &[(R::Snap, BTreeMap<String, TemporalState>)],
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    start: usize,
+    end: usize,
+    target_assertions: &[String],
+    check: &mut F,
+) -> Option<ReplayOutcome<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    R: MinRewind<E>,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut assertions = Assertions::default();
+    let mut legal = Vec::new();
+    let mut executed = Vec::with_capacity(actions.len());
+    let mut replaced_any = false;
+
+    let loop_start = if rewind.supported() && start < prefix_snaps.len() {
+        rewind.restore(env, &prefix_snaps[start].0);
+        assertions.restore_temporal(&prefix_snaps[start].1);
+        executed.extend_from_slice(&actions[..start]);
+        start
+    } else {
+        env.reset(seed, fault_mask);
+        assertions.at_step(0);
+        check(env, &mut assertions);
+        if !always_failure_names(&assertions).is_empty() {
+            return None;
+        }
+        0
+    };
+
+    for (offset, recorded) in actions[loop_start..].iter().enumerate() {
+        let idx = loop_start + offset;
+        if env.is_terminal() || !apply_fault_changes_at_step(env, fault_schedule, idx) {
+            return None;
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        let chosen = if (start..end).contains(&idx) {
+            let first = legal.first()?.clone();
+            if &first != recorded {
+                replaced_any = true;
+            }
+            first
+        } else {
+            if !legal.contains(recorded) {
+                return None;
+            }
+            recorded.clone()
+        };
+        env.step(&chosen);
+        executed.push(chosen);
+        assertions.at_step(executed.len());
+        check(env, &mut assertions);
+        let failed = always_failure_names(&assertions);
+        if !failed.is_empty() {
+            if failed == target_assertions && (replaced_any || executed.len() < actions.len()) {
+                let steps = executed.len();
+                return Some(ReplayOutcome {
+                    trace: Trace {
+                        seed,
+                        actions: executed,
+                        terminal_score: env.score(),
+                        steps,
+                    },
+                    first_failing_step: Some(idx + 1),
+                    failed_assertions: failed,
+                    illegal_action_at_step: None,
+                    final_hash: env.state_hash(),
+                });
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Multi-stage bounded failure minimizer reusing a single environment instance:
+/// 1. Strips unnecessary starting `fault_mask` bits and mid-run `fault_schedule` entries.
+/// 2. Delta-debugs (deletes) chunks of actions while preserving the exact failing assertion set.
+/// 3. Simplifies remaining non-essential action windows to the canonical first legal action (`legal[0]`).
+pub fn minimize_failing_trace<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    max_attempts: usize,
+    check: &mut F,
+) -> Option<MinimizedFailure<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    minimize_failing_trace_inner::<E, NoMinSnap, F>(
+        &NoMinSnap,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        max_attempts,
+        check,
+    )
+}
+
+/// Snapshot-accelerated variant of [`minimize_failing_trace`] that restores
+/// prefix [`Snapshot`]s in O(1) during chunk deletion and action simplification.
+pub fn minimize_failing_trace_snapshotted<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    max_attempts: usize,
+    check: &mut F,
+) -> Option<MinimizedFailure<E::Action>>
+where
+    E: Snapshot,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    minimize_failing_trace_inner::<E, UseMinSnap, F>(
+        &UseMinSnap,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        max_attempts,
+        check,
+    )
+}
+
+fn minimize_failing_trace_inner<E, R, F>(
+    rewind: &R,
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    max_attempts: usize,
+    check: &mut F,
+) -> Option<MinimizedFailure<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    R: MinRewind<E>,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed_with_faults(seed, fault_mask);
+    let base = replay_checked_on_env(
+        &mut env,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        check,
+        false,
+    );
+    if base.illegal_action_at_step.is_some() || !base.failed() {
+        return None;
+    }
+    let target_assertions = base.failed_assertions.clone();
+    let mut best_outcome = base;
+    let mut best_mask = fault_mask;
+    let mut best_schedule = trim_schedule(fault_schedule, best_outcome.trace.actions.len());
+    let mut attempts = 0_usize;
+
+    // Stage 1: minimize fault_mask and fault_schedule.
+    if (best_mask != 0 || !best_schedule.is_empty()) && attempts < max_attempts {
+        attempts += 1;
+        let res = replay_checked_on_env(
+            &mut env,
+            seed,
+            0,
+            &[],
+            &best_outcome.trace.actions,
+            check,
+            true,
+        );
+        if res.illegal_action_at_step.is_none() && res.failed_assertions == target_assertions {
+            best_mask = 0;
+            best_schedule.clear();
+            best_outcome = res;
+        }
+    }
+    if best_mask != 0 {
+        for bit in 0..64 {
+            let flag = 1_u64 << bit;
+            if (best_mask & flag) == 0 || attempts >= max_attempts {
+                continue;
+            }
+            let cand_mask = best_mask & !flag;
+            let cand_sched: Vec<FaultChange> = best_schedule
+                .iter()
+                .map(|c| FaultChange {
+                    step: c.step,
+                    fault_mask: c.fault_mask & !flag,
+                })
+                .collect();
+            attempts += 1;
+            let res = replay_checked_on_env(
+                &mut env,
+                seed,
+                cand_mask,
+                &cand_sched,
+                &best_outcome.trace.actions,
+                check,
+                true,
+            );
+            if res.illegal_action_at_step.is_none() && res.failed_assertions == target_assertions {
+                best_mask = cand_mask;
+                best_outcome = res;
+                best_schedule = trim_schedule(&cand_sched, best_outcome.trace.actions.len());
+            }
+        }
+    }
+    if !best_schedule.is_empty() {
+        let mut idx = best_schedule.len();
+        while idx > 0 && attempts < max_attempts {
+            idx -= 1;
+            let mut cand_sched = best_schedule.clone();
+            cand_sched.remove(idx);
+            attempts += 1;
+            let res = replay_checked_on_env(
+                &mut env,
+                seed,
+                best_mask,
+                &cand_sched,
+                &best_outcome.trace.actions,
+                check,
+                true,
+            );
+            if res.illegal_action_at_step.is_none() && res.failed_assertions == target_assertions {
+                best_outcome = res;
+                best_schedule = trim_schedule(&cand_sched, best_outcome.trace.actions.len());
+                idx = idx.min(best_schedule.len());
+                continue;
+            }
+            let extra = best_schedule[idx].fault_mask & !best_mask;
+            for bit in 0..64 {
+                let flag = 1_u64 << bit;
+                if (extra & flag) == 0 || attempts >= max_attempts {
+                    continue;
+                }
+                let mut cand_sched = best_schedule.clone();
+                cand_sched[idx].fault_mask &= !flag;
+                attempts += 1;
+                let res = replay_checked_on_env(
+                    &mut env,
+                    seed,
+                    best_mask,
+                    &cand_sched,
+                    &best_outcome.trace.actions,
+                    check,
+                    true,
+                );
+                if res.illegal_action_at_step.is_none()
+                    && res.failed_assertions == target_assertions
+                {
+                    best_outcome = res;
+                    best_schedule = trim_schedule(&cand_sched, best_outcome.trace.actions.len());
+                    if idx >= best_schedule.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: delta-debugging chunk deletion (snapshot-accelerated when available).
+    // Reserve ~40% of the remaining attempt budget for Stage 3 canonical action simplification
+    // so timing-sensitive real-time traces that resist deletion still get simplified.
+    let remaining_after_faults = max_attempts.saturating_sub(attempts);
+    let stage2_limit = if remaining_after_faults >= 8 {
+        attempts + (remaining_after_faults * 3) / 5
+    } else {
+        max_attempts
+    };
+    let mut prefix_snaps = if rewind.supported() {
+        rewind.capture_prefixes(
+            &mut env,
+            seed,
+            best_mask,
+            &best_schedule,
+            &best_outcome.trace.actions,
+            check,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut chunk_size = best_outcome.trace.actions.len().div_ceil(2);
+    while chunk_size >= 1 && attempts < stage2_limit {
+        let mut improved = false;
+        let mut start = 0;
+        while start < best_outcome.trace.actions.len() && attempts < stage2_limit {
+            let end = (start + chunk_size).min(best_outcome.trace.actions.len());
+            let mut candidate =
+                Vec::with_capacity(best_outcome.trace.actions.len() - (end - start));
+            candidate.extend_from_slice(&best_outcome.trace.actions[..start]);
+            candidate.extend_from_slice(&best_outcome.trace.actions[end..]);
+            let cand_sched =
+                remap_schedule_after_delete(&best_schedule, start, end, candidate.len());
+            attempts += 1;
+            let res = if rewind.supported() && start < prefix_snaps.len() {
+                replay_suffix_from_snap(
+                    &mut env,
+                    rewind,
+                    &prefix_snaps[start],
+                    seed,
+                    &cand_sched,
+                    &candidate,
+                    start,
+                    check,
+                )
+            } else {
+                replay_checked_on_env(
+                    &mut env,
+                    seed,
+                    best_mask,
+                    &cand_sched,
+                    &candidate,
+                    check,
+                    true,
+                )
+            };
+            if res.illegal_action_at_step.is_none()
+                && res.failed_assertions == target_assertions
+                && res.trace.actions.len() < best_outcome.trace.actions.len()
+            {
+                best_outcome = res;
+                best_schedule = trim_schedule(&cand_sched, best_outcome.trace.actions.len());
+                if rewind.supported() {
+                    prefix_snaps = rewind.capture_prefixes(
+                        &mut env,
+                        seed,
+                        best_mask,
+                        &best_schedule,
+                        &best_outcome.trace.actions,
+                        check,
+                    );
+                }
+                improved = true;
+                break;
+            }
+            start = end;
+        }
+        if !improved {
+            if chunk_size == 1 {
+                break;
+            }
+            chunk_size /= 2;
+        }
+    }
+
+    // Stage 3: simplify non-essential actions to canonical `legal[0]` (e.g. `Idle`).
+    let mut canonical = compute_canonical_flags(
+        &mut env,
+        seed,
+        best_mask,
+        &best_schedule,
+        &best_outcome.trace.actions,
+    );
+    let initial_non_canonical = canonical.iter().filter(|&&c| !c).count();
+    let mut chunk_size = best_outcome.trace.actions.len().div_ceil(2);
+    while chunk_size >= 1 && attempts < max_attempts {
+        let mut improved = false;
+        let mut start = 0;
+        while start < best_outcome.trace.actions.len() && attempts < max_attempts {
+            let end = (start + chunk_size).min(best_outcome.trace.actions.len());
+            if canonical[start..end].iter().all(|&c| c) {
+                start = end;
+                continue;
+            }
+            attempts += 1;
+            if let Some(res) = try_simplify_window(
+                &mut env,
+                rewind,
+                &prefix_snaps,
+                seed,
+                best_mask,
+                &best_schedule,
+                &best_outcome.trace.actions,
+                start,
+                end,
+                &target_assertions,
+                check,
+            ) {
+                best_outcome = res;
+                best_schedule = trim_schedule(&best_schedule, best_outcome.trace.actions.len());
+                if rewind.supported() {
+                    prefix_snaps = rewind.capture_prefixes(
+                        &mut env,
+                        seed,
+                        best_mask,
+                        &best_schedule,
+                        &best_outcome.trace.actions,
+                        check,
+                    );
+                }
+                canonical = compute_canonical_flags(
+                    &mut env,
+                    seed,
+                    best_mask,
+                    &best_schedule,
+                    &best_outcome.trace.actions,
+                );
+                improved = true;
+                break;
+            }
+            start = end;
+        }
+        if !improved {
+            if chunk_size == 1 {
+                break;
+            }
+            chunk_size /= 2;
+        }
+    }
+    let final_non_canonical = canonical.iter().filter(|&&c| !c).count();
+    let simplified_actions = initial_non_canonical.saturating_sub(final_non_canonical);
+
+    let first_failing_step = best_outcome
+        .first_failing_step
+        .unwrap_or(best_outcome.trace.steps);
+    Some(MinimizedFailure {
+        trace: best_outcome.trace,
+        fault_mask: best_mask,
+        fault_schedule: best_schedule,
+        first_failing_step,
+        failed_assertions: best_outcome.failed_assertions,
+        final_hash: best_outcome.final_hash,
+        simplified_actions,
+    })
+}
+
 /// Localize the latest decision ("point of no return") in a failing trace where
 /// choosing an alternative legal action avoids the `always` failure.
 ///
@@ -1452,7 +2312,40 @@ where
     E::Action: PartialEq,
     F: FnMut(&E, &mut Assertions),
 {
-    let base = replay_checked_with_faults::<E, F>(seed, fault_mask, actions, check);
+    find_divergence_decision_with_schedule::<E, F>(
+        seed,
+        fault_mask,
+        &[],
+        actions,
+        max_lookback,
+        check,
+    )
+}
+
+/// Schedule-aware counterfactual failure localization ("point of no return").
+pub fn find_divergence_decision_with_schedule<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    max_lookback: usize,
+    check: &mut F,
+) -> Option<DivergenceReport<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed_with_faults(seed, fault_mask);
+    let base = replay_checked_on_env(
+        &mut env,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        check,
+        false,
+    );
     if base.illegal_action_at_step.is_some() || !base.failed() {
         return None;
     }
@@ -1470,7 +2363,6 @@ where
         });
     }
 
-    let mut env = E::from_seed_with_faults(seed, fault_mask);
     let mut legal = Vec::new();
     let mut probe_legal = Vec::new();
     let start_step = failing_step.saturating_sub(max_lookback);
@@ -1479,9 +2371,11 @@ where
     for decision_step in (start_step..failing_step).rev() {
         steps_scanned += 1;
         env.reset(seed, fault_mask);
-        for act in &actions[..decision_step] {
+        for (idx, act) in actions[..decision_step].iter().enumerate() {
+            let _ = apply_fault_changes_at_step(&mut env, fault_schedule, idx);
             env.step(act);
         }
+        let _ = apply_fault_changes_at_step(&mut env, fault_schedule, decision_step);
         legal.clear();
         env.legal_actions(&mut legal);
         let total_legal_actions = legal.len();
@@ -1499,10 +2393,12 @@ where
             assertions.at_step(0);
             check(&env, &mut assertions);
             for (idx, act) in actions[..decision_step].iter().enumerate() {
+                let _ = apply_fault_changes_at_step(&mut env, fault_schedule, idx);
                 env.step(act);
                 assertions.at_step(idx + 1);
                 check(&env, &mut assertions);
             }
+            let _ = apply_fault_changes_at_step(&mut env, fault_schedule, decision_step);
             env.step(alt);
             assertions.at_step(decision_step + 1);
             check(&env, &mut assertions);
@@ -1515,13 +2411,17 @@ where
                     if env.is_terminal() {
                         break;
                     }
+                    let tail_step = decision_step + 1 + offset;
+                    if !apply_fault_changes_at_step(&mut env, fault_schedule, tail_step) {
+                        break;
+                    }
                     probe_legal.clear();
                     env.legal_actions(&mut probe_legal);
                     if !probe_legal.contains(tail_act) {
                         break;
                     }
                     env.step(tail_act);
-                    assertions.at_step(decision_step + 2 + offset);
+                    assertions.at_step(tail_step + 1);
                     check(&env, &mut assertions);
                     if total_always_failures(&assertions) > 0 {
                         failed = true;
@@ -1554,6 +2454,171 @@ where
     Some(DivergenceReport {
         failing_step,
         failed_assertions: base.failed_assertions,
+        critical_step: None,
+        recorded_action: None,
+        safe_alternative: None,
+        safe_alternatives_count: 0,
+        total_legal_actions: 0,
+        steps_scanned,
+    })
+}
+
+/// Snapshot-accelerated counterfactual failure localization. Captures one
+/// [`Snapshot`] per lookback decision in a single forward pass and probes all
+/// legal alternatives in O(1) without replaying prefixes from tick 0.
+pub fn find_divergence_decision_snapshotted<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    max_lookback: usize,
+    check: &mut F,
+) -> Option<DivergenceReport<E::Action>>
+where
+    E: Snapshot,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed_with_faults(seed, fault_mask);
+    let mut assertions = Assertions::default();
+    let mut legal = Vec::new();
+    let mut probe_legal = Vec::new();
+
+    assertions.at_step(0);
+    check(&env, &mut assertions);
+    let init_failed = always_failure_names(&assertions);
+    if !init_failed.is_empty() {
+        return Some(DivergenceReport {
+            failing_step: 0,
+            failed_assertions: init_failed,
+            critical_step: None,
+            recorded_action: None,
+            safe_alternative: None,
+            safe_alternatives_count: 0,
+            total_legal_actions: 0,
+            steps_scanned: 0,
+        });
+    }
+
+    // Single forward pass to find `failing_step` and capture snapshots across the tail window.
+    let mut window: Vec<(usize, E::State, BTreeMap<String, TemporalState>)> = Vec::new();
+    let mut failing_step = None;
+    let mut failed_assertions = Vec::new();
+    for (idx, act) in actions.iter().enumerate() {
+        if env.is_terminal() || !apply_fault_changes_at_step(&mut env, fault_schedule, idx) {
+            return None;
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        if !legal.contains(act) {
+            return None;
+        }
+        if max_lookback > 0 {
+            if window.len() == max_lookback {
+                window.remove(0);
+            }
+            window.push((idx, env.save_snapshot(), assertions.temporal().clone()));
+        }
+        env.step(act);
+        assertions.at_step(idx + 1);
+        check(&env, &mut assertions);
+        let failed = always_failure_names(&assertions);
+        if !failed.is_empty() {
+            failing_step = Some(idx + 1);
+            failed_assertions = failed;
+            break;
+        }
+    }
+
+    let failing_step = failing_step?;
+    if max_lookback == 0 {
+        return Some(DivergenceReport {
+            failing_step,
+            failed_assertions,
+            critical_step: None,
+            recorded_action: None,
+            safe_alternative: None,
+            safe_alternatives_count: 0,
+            total_legal_actions: 0,
+            steps_scanned: 0,
+        });
+    }
+
+    let mut steps_scanned = 0_usize;
+    for (decision_step, snap, saved_temporal) in window.iter().rev() {
+        let decision_step = *decision_step;
+        steps_scanned += 1;
+        env.restore_snapshot(snap);
+        legal.clear();
+        env.legal_actions(&mut legal);
+        let total_legal_actions = legal.len();
+        let recorded = &actions[decision_step];
+
+        let mut safe_alternative = None;
+        let mut safe_alternatives_count = 0_usize;
+
+        for alt in &legal {
+            if alt == recorded {
+                continue;
+            }
+            env.restore_snapshot(snap);
+            let mut probe_assertions = Assertions::default();
+            probe_assertions.restore_temporal(saved_temporal);
+            env.step(alt);
+            probe_assertions.at_step(decision_step + 1);
+            check(&env, &mut probe_assertions);
+
+            let mut failed = total_always_failures(&probe_assertions) > 0;
+            if !failed {
+                for (offset, tail_act) in
+                    actions[decision_step + 1..failing_step].iter().enumerate()
+                {
+                    if env.is_terminal() {
+                        break;
+                    }
+                    let tail_step = decision_step + 1 + offset;
+                    if !apply_fault_changes_at_step(&mut env, fault_schedule, tail_step) {
+                        break;
+                    }
+                    probe_legal.clear();
+                    env.legal_actions(&mut probe_legal);
+                    if !probe_legal.contains(tail_act) {
+                        break;
+                    }
+                    env.step(tail_act);
+                    probe_assertions.at_step(tail_step + 1);
+                    check(&env, &mut probe_assertions);
+                    if total_always_failures(&probe_assertions) > 0 {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                safe_alternatives_count += 1;
+                if safe_alternative.is_none() {
+                    safe_alternative = Some(alt.clone());
+                }
+            }
+        }
+
+        if safe_alternatives_count > 0 {
+            return Some(DivergenceReport {
+                failing_step,
+                failed_assertions,
+                critical_step: Some(decision_step),
+                recorded_action: Some(recorded.clone()),
+                safe_alternative,
+                safe_alternatives_count,
+                total_legal_actions,
+                steps_scanned,
+            });
+        }
+    }
+
+    Some(DivergenceReport {
+        failing_step,
+        failed_assertions,
         critical_step: None,
         recorded_action: None,
         safe_alternative: None,

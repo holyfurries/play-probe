@@ -10,8 +10,8 @@ use std::marker::PhantomData;
 use bevy::app::App;
 use bevy::ecs::world::World;
 use play_probe_core::{
-    Assertions, CampaignConfig, CampaignReport, Environment, Outcome, Policy, ReplayOutcome, Trace,
-    replay_checked, replay_trace, run_campaign, shrink_trace,
+    Assertions, CampaignConfig, CampaignReport, Environment, FaultSpec, Outcome, Policy,
+    ReplayOutcome, Trace, replay_checked, replay_trace, run_campaign, shrink_trace,
 };
 
 /// Game-supplied hooks that connect a headless Bevy [`App`] to `play-probe`.
@@ -28,6 +28,17 @@ pub trait BevyGame: Sized {
     /// Optional fault-injection constructor. Zero means normal fault-free execution.
     fn build_with_faults(seed: u64, _fault_mask: u64) -> (Self, App) {
         Self::build(seed)
+    }
+
+    /// Optional catalog of named deterministic fault-injection bits exposed by this adapter.
+    fn fault_catalog() -> Vec<FaultSpec> {
+        Vec::new()
+    }
+
+    /// Optional mid-episode fault-mask update (Antithesis-style nemesis injection).
+    /// Return `true` if `fault_mask` was applied live, or `false` (default) if faults are static.
+    fn set_fault_mask(&mut self, _world: &mut World, _fault_mask: u64) -> bool {
+        false
     }
 
     /// Optional in-place reset for reusing an already-built headless Bevy `App`
@@ -160,6 +171,14 @@ impl<G: BevyGame> Environment for BevyEnv<G> {
     fn from_seed_with_faults(seed: u64, fault_mask: u64) -> Self {
         let (game, app) = G::build_with_faults(seed, fault_mask);
         Self { game, app }
+    }
+
+    fn fault_catalog() -> Vec<FaultSpec> {
+        G::fault_catalog()
+    }
+
+    fn set_fault_mask(&mut self, fault_mask: u64) -> bool {
+        self.game.set_fault_mask(self.app.world_mut(), fault_mask)
     }
 
     fn reset(&mut self, seed: u64, fault_mask: u64) {

@@ -8,11 +8,14 @@ pub use play_probe_policies as policies;
 
 pub use play_probe_core::{
     AbComparison, Assertions, CampaignConfig, CampaignReport, DivergenceReport, Environment,
-    Episode, EventStats, GuidanceDirection, GuidanceStats, Outcome, PairedScores, Policy,
-    PropertyKind, PropertyStats, ReplayOutcome, SeedRng, Snapshot, TemporalState, Trace,
-    compare_campaigns, find_divergence_decision, minimize_failure, replay_checked,
-    replay_checked_with_faults, replay_trace, run_campaign, run_campaign_parallel,
-    run_campaign_parallel_with, shrink_trace,
+    Episode, EventStats, FaultChange, FaultSpec, GuidanceDirection, GuidanceStats,
+    MinimizedFailure, Outcome, PairedScores, Policy, PropertyKind, PropertyStats, ReplayOutcome,
+    SeedRng, Snapshot, TemporalState, Trace, apply_fault_changes_at_step, compare_campaigns,
+    find_divergence_decision, find_divergence_decision_snapshotted,
+    find_divergence_decision_with_schedule, minimize_failing_trace,
+    minimize_failing_trace_snapshotted, minimize_failure, replay_checked,
+    replay_checked_with_faults, replay_checked_with_schedule, replay_trace, run_campaign,
+    run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
 };
 pub use play_probe_policies::explore::{
     ArchiveCell, CellKey, CorpusStats, CorpusTrace, ExploreConfig, ExploreError, ExploreReport,

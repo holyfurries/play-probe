@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::cli::{
     EpisodeSummary, FaultFilter, GuidanceSummary, Manifest, QueryFilter, SavedTrace, Summary,
-    WitnessSummary,
+    WitnessSummary, format_fault_mask,
 };
 
 /// HTTP response produced by [`handle_request`].
@@ -339,10 +339,16 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
             let checks = format!("{} pass / {} fail", p.passed_count, p.failed_count);
             let witness_cell = if let Some(w) = witness_by_marker.get(p.name.as_str()) {
                 let href = trace_href(&w.trace_file);
-                let label = if w.fault_mask != 0 {
+                let label = if w.fault_mask != 0 || !w.fault_schedule.is_empty() {
+                    let eff = w
+                        .fault_schedule
+                        .iter()
+                        .fold(w.fault_mask, |acc, c| acc | c.fault_mask);
                     format!(
-                        "seed {} @ step {} (faults {:#x})",
-                        w.seed, w.step, w.fault_mask
+                        "seed {} @ step {} (faults {})",
+                        w.seed,
+                        w.step,
+                        format_fault_mask(eff, &summary.faults)
                     )
                 } else {
                     format!("seed {} @ step {}", w.seed, w.step)
@@ -406,6 +412,9 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
         if exp.lookahead_probes > 0 {
             stats_line.push_str(&format!(" · {} lookahead probes", exp.lookahead_probes));
         }
+        if exp.nemesis_injections > 0 {
+            stats_line.push_str(&format!(" · {} nemesis faults", exp.nemesis_injections));
+        }
         if exp.corpus_traces > 0 {
             stats_line.push_str(&format!(
                 " · corpus: {} traces ({} cells seeded, {} truncated)",
@@ -418,11 +427,11 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
             .take(16)
             .map(|cell| {
                 let score_str = format!("{:.2}", cell.score);
-                let faults_str = if cell.fault_mask == 0 {
-                    "0".to_owned()
-                } else {
-                    format!("{:#x}", cell.fault_mask)
-                };
+                let eff = cell
+                    .fault_schedule
+                    .iter()
+                    .fold(cell.fault_mask, |acc, c| acc | c.fault_mask);
+                let faults_str = format_fault_mask(eff, &summary.faults);
                 let progress_str = if cell.selections > 0 {
                     let pct = (cell.discoveries as f64) * 100.0 / (cell.selections as f64);
                     format!("{}/{} ({:.0}%)", cell.discoveries, cell.selections, pct)
@@ -552,8 +561,8 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                         let href = trace_href(tf);
                         let label = if g.best_fault_mask != 0 {
                             format!(
-                                "seed {seed} @ step {step} (faults {:#x})",
-                                g.best_fault_mask
+                                "seed {seed} @ step {step} (faults {})",
+                                format_fault_mask(g.best_fault_mask, &summary.faults)
                             )
                         } else {
                             format!("seed {seed} @ step {step}")
@@ -563,8 +572,8 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                     (None, Some(seed), Some(step)) => {
                         let label = if g.best_fault_mask != 0 {
                             format!(
-                                "seed {seed} @ step {step} (faults {:#x})",
-                                g.best_fault_mask
+                                "seed {seed} @ step {step} (faults {})",
+                                format_fault_mask(g.best_fault_mask, &summary.faults)
                             )
                         } else {
                             format!("seed {seed} @ step {step}")
@@ -763,7 +772,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
     let matched_episodes: Vec<&EpisodeSummary> = summary
         .episodes
         .iter()
-        .filter(|ep| query_filter.matches(ep))
+        .filter(|ep| query_filter.matches_with_faults(ep, &summary.faults))
         .collect();
     let match_pct = if !summary.episodes.is_empty() {
         (matched_episodes.len() as f64) * 100.0 / (summary.episodes.len() as f64)
@@ -782,11 +791,7 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
         .take(32)
         .map(|ep| {
             let outcome = format!("{:?}", ep.outcome);
-            let faults_str = if ep.fault_mask == 0 {
-                "0".to_owned()
-            } else {
-                format!("{:#x}", ep.fault_mask)
-            };
+            let faults_str = format_fault_mask(ep.effective_fault_mask(), &summary.faults);
             let reason = ep.reason.as_deref().unwrap_or("—").to_owned();
             let score = format!("{:.2}", ep.score);
             let reached = if !ep.first_hits.is_empty() {
@@ -848,16 +853,26 @@ fn render_overview(root: &Path, baseline_dir: Option<&Path>, filter: &FormFilter
                 let replay_cmd = format!("play-probe replay {}/{}", root_display, f.trace_file);
                 let href = trace_href(&f.trace_file);
                 let assertions_text = f.failed_assertions.join(", ");
-                let faults_str = if f.fault_mask == 0 {
-                    "0".to_owned()
-                } else {
-                    format!("{:#x}", f.fault_mask)
-                };
+                let eff_faults = f
+                    .fault_schedule
+                    .iter()
+                    .fold(f.fault_mask, |acc, c| acc | c.fault_mask);
+                let faults_str = format_fault_mask(eff_faults, &summary.faults);
                 let hits_str = format!("{} runs / {} seeds", f.occurrences, f.affected_seeds);
                 let min_cell = match (f.minimized_steps, f.minimized_trace_file.as_deref()) {
                     (Some(steps), Some(tf)) => {
                         let min_href = trace_href(tf);
-                        let label = format!("{steps} steps");
+                        let mut parts = vec![format!("{steps} steps")];
+                        if let Some(min_fm) = f.minimized_fault_mask {
+                            parts.push(format!(
+                                "faults {}",
+                                format_fault_mask(min_fm, &summary.faults)
+                            ));
+                        }
+                        if let Some(simp) = f.simplified_actions {
+                            parts.push(format!("{simp} simplified"));
+                        }
+                        let label = parts.join(", ");
                         html! { <a href={min_href}>{label}</a> }
                     }
                     _ => html! { "—" },
@@ -1282,7 +1297,28 @@ fn render_trace(root: &Path, filename: &str) -> Response {
     let inspect_cmd = format!("play-probe inspect {} --at {inspect_step}", path.display());
     let raw_href = format!("/raw/{filename}");
     let hash_hex = format!("{:#018x}", trace.final_hash);
-    let faults_hex = format!("{:#x}", trace.fault_mask);
+    let summary_faults: Vec<crate::cli::FaultInfo> = fs::read_to_string(root.join("summary.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Summary>(&s).ok())
+        .map(|s| s.faults)
+        .unwrap_or_default();
+    let faults_label = format_fault_mask(trace.fault_mask, &summary_faults);
+    let schedule_text = if trace.fault_schedule.is_empty() {
+        None
+    } else {
+        let items: Vec<String> = trace
+            .fault_schedule
+            .iter()
+            .map(|c| {
+                format!(
+                    "@{} -> {}",
+                    c.step,
+                    format_fault_mask(c.fault_mask, &summary_faults)
+                )
+            })
+            .collect();
+        Some(items.join(", "))
+    };
     let step_text = trace
         .first_failing_step
         .map_or_else(|| "none".to_owned(), |s| s.to_string());
@@ -1315,10 +1351,11 @@ fn render_trace(root: &Path, filename: &str) -> Response {
                 <p class="meta">
                     {&trace.game_name} " v" {&trace.game_version}
                     " · adapter v" {&trace.adapter_version}
-                    " · faults: " <code>{faults_hex}</code>
+                    " · faults: " <code>{faults_label}</code>
                     " · first failing step: " {step_text}
                     " · hash: " <code>{hash_hex}</code>
                 </p>
+                {schedule_text.map(|s| html! { <p><strong>"Fault schedule: "</strong><code>{s}</code></p> })}
                 <p><strong>"Failed assertions: "</strong><code>{assertions_text}</code></p>
                 <p><strong>"Reproduce: "</strong><code>{replay_cmd}</code></p>
                 <p><strong>"Time-travel inspect: "</strong><code>{inspect_cmd}</code></p>

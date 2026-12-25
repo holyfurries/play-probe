@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use play_probe_core::swarm::{Mix, Schedule};
 use play_probe_core::{
-    Assertions, Environment, Episode, GuidanceDirection, GuidanceStats, Outcome, Policy,
-    PropertyKind, SeedRng, Snapshot, TemporalState, Trace,
+    Assertions, Environment, Episode, FaultChange, GuidanceDirection, GuidanceStats, Outcome,
+    Policy, PropertyKind, SeedRng, Snapshot, TemporalState, Trace, apply_fault_changes_at_step,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +110,9 @@ pub struct ExploreConfig {
     /// Bitset of deterministic fault-injection flags to sample across roots (`0` = fault-free only).
     #[serde(default)]
     pub fault_bits: u64,
+    /// Bitset of dynamic fault flags eligible for mid-episode nemesis injection on branched tasks.
+    #[serde(default)]
+    pub dynamic_fault_bits: u64,
     /// Candidate actions probed per decision on guided lookahead branches (`0` = disabled).
     #[serde(default)]
     pub lookahead_samples: usize,
@@ -144,6 +147,7 @@ impl Default for ExploreConfig {
             max_hold_steps: 8,
             swarm: true,
             fault_bits: 0,
+            dynamic_fault_bits: 0,
             lookahead_samples: 0,
             lookahead_horizon: 1,
             lookahead_percent: 25,
@@ -213,6 +217,8 @@ pub struct ArchiveCell<A> {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
     pub score: f64,
     pub state_hash: u64,
@@ -232,6 +238,20 @@ pub struct ArchiveCell<A> {
     pub failures_from_here: u64,
 }
 
+impl<A> ArchiveCell<A> {
+    pub fn active_fault_mask(&self) -> u64 {
+        self.fault_schedule
+            .last()
+            .map_or(self.fault_mask, |c| c.fault_mask)
+    }
+
+    pub fn effective_fault_mask(&self) -> u64 {
+        self.fault_schedule
+            .iter()
+            .fold(self.fault_mask, |acc, c| acc | c.fault_mask)
+    }
+}
+
 /// Shortest replayable action prefix that reaches a `sometimes` property.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MilestoneWitness<A> {
@@ -239,10 +259,20 @@ pub struct MilestoneWitness<A> {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
     pub score: f64,
     pub state_hash: u64,
     pub actions: Vec<A>,
+}
+
+impl<A> MilestoneWitness<A> {
+    pub fn effective_fault_mask(&self) -> u64 {
+        self.fault_schedule
+            .iter()
+            .fold(self.fault_mask, |acc, c| acc | c.fault_mask)
+    }
 }
 
 /// Replayable action prefix achieving the best observed value on a numeric/boolean guidance signal.
@@ -256,10 +286,20 @@ pub struct GuidanceWitness<A> {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
     pub score: f64,
     pub state_hash: u64,
     pub actions: Vec<A>,
+}
+
+impl<A> GuidanceWitness<A> {
+    pub fn effective_fault_mask(&self) -> u64 {
+        self.fault_schedule
+            .iter()
+            .fold(self.fault_mask, |acc, c| acc | c.fault_mask)
+    }
 }
 
 /// Replayable trace used to warm-start an exploration archive across runs or commits.
@@ -268,6 +308,8 @@ pub struct CorpusTrace<A> {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub actions: Vec<A>,
 }
 
@@ -311,6 +353,8 @@ pub struct ExploreReport<A> {
     pub snapshot_restores: u64,
     #[serde(default)]
     pub lookahead_probes: u64,
+    #[serde(default)]
+    pub nemesis_injections: u64,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
@@ -386,6 +430,8 @@ struct BranchTask<A, S> {
     branch_index: usize,
     seed: u64,
     fault_mask: u64,
+    prefix_fault_schedule: Vec<FaultChange>,
+    nemesis_inject: Option<(usize, u64)>,
     parent_key: Option<CellKey>,
     prefix_actions: Vec<A>,
     prefix_hash: u64,
@@ -406,6 +452,7 @@ struct CandidateCell<A, S> {
     key: CellKey,
     seed: u64,
     fault_mask: u64,
+    fault_schedule: Vec<FaultChange>,
     step: usize,
     score: f64,
     state_hash: u64,
@@ -429,6 +476,7 @@ struct BranchResult<A, S> {
     new_steps: u64,
     replayed_steps: u64,
     lookahead_probes: u64,
+    nemesis_injections: u64,
     used_snapshot: bool,
 }
 
@@ -709,10 +757,12 @@ where
     let mut replayed_steps = 0_u64;
     let mut snapshot_restores = 0_u64;
     let mut lookahead_probes = 0_u64;
+    let mut nemesis_injections = 0_u64;
     let mut score_min = f64::INFINITY;
     let mut score_max = f64::NEG_INFINITY;
     let mut score_sum = 0.0_f64;
     let mut fresh_counter = 0_u64;
+    let mut nemesis_counter = 0_u64;
     let mut lookahead_counter = 0_usize;
     let mut completed_branches = 0_usize;
     let mut waves_run = 0_usize;
@@ -810,10 +860,42 @@ where
                 Some(key) => {
                     let cell = archive.get_mut(&key).expect("selected cell must exist");
                     cell.selections += 1;
+                    let nemesis_inject = if config.dynamic_fault_bits != 0 {
+                        let slot = nemesis_counter;
+                        nemesis_counter += 1;
+                        if slot % 4 == 1 {
+                            let cur_active = cell.active_fault_mask();
+                            let toggle = sample_dynamic_fault_mask(
+                                config.dynamic_fault_bits,
+                                plan_seed ^ 0x94d0_49bb_1331_11eb,
+                            );
+                            let next_mask = cur_active ^ toggle;
+                            let rem = config
+                                .max_steps_per_episode
+                                .saturating_sub(cell.step)
+                                .min(config.branch_steps);
+                            if rem > 0 && next_mask != cur_active {
+                                let offset = if (slot / 4).is_multiple_of(2) {
+                                    0
+                                } else {
+                                    plan_rng.next_usize(rem)
+                                };
+                                Some((cell.step + offset, next_mask))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     BranchTask {
                         branch_index,
                         seed: cell.seed,
                         fault_mask: cell.fault_mask,
+                        prefix_fault_schedule: cell.fault_schedule.clone(),
+                        nemesis_inject,
                         parent_key: Some(key),
                         prefix_actions: cell.actions.clone(),
                         prefix_hash: cell.state_hash,
@@ -840,6 +922,8 @@ where
                         branch_index,
                         seed,
                         fault_mask,
+                        prefix_fault_schedule: Vec::new(),
+                        nemesis_inject: None,
                         parent_key: None,
                         prefix_actions: Vec::new(),
                         prefix_hash: 0,
@@ -874,6 +958,7 @@ where
             total_steps += result.new_steps;
             replayed_steps += result.replayed_steps;
             lookahead_probes += result.lookahead_probes;
+            nemesis_injections += result.nemesis_injections;
             if result.used_snapshot {
                 snapshot_restores += 1;
             }
@@ -958,6 +1043,7 @@ where
         replayed_steps,
         snapshot_restores,
         lookahead_probes,
+        nemesis_injections,
         elapsed_ms: started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         corpus: corpus_stats,
         strategy_stats: bandit.into_stats(),
@@ -1037,6 +1123,7 @@ where
             &env,
             trace.seed,
             trace.fault_mask,
+            &[],
             0,
             &actions,
             &assertions,
@@ -1046,6 +1133,7 @@ where
             &env,
             trace.seed,
             trace.fault_mask,
+            &[],
             0,
             &actions,
             &assertions,
@@ -1056,11 +1144,24 @@ where
         let mut prev_reached = assertions.first_hits().len();
         let mut truncated = false;
         let mut last_archived_step = None;
+        let mut applied_schedule: Vec<FaultChange> = Vec::new();
+        let mut active_fault_mask = trace.fault_mask;
 
         for action in trace.actions.iter().take(config.max_steps_per_episode) {
             if env.is_terminal() {
                 truncated = true;
                 break;
+            }
+            let cur_step = actions.len();
+            if !apply_fault_changes_at_step(&mut env, &trace.fault_schedule, cur_step) {
+                truncated = true;
+                break;
+            }
+            for &change in &trace.fault_schedule {
+                if change.step == cur_step {
+                    active_fault_mask = change.fault_mask;
+                    applied_schedule.push(change);
+                }
             }
             legal.clear();
             env.legal_actions(&mut legal);
@@ -1082,6 +1183,7 @@ where
                     &env,
                     trace.seed,
                     trace.fault_mask,
+                    &applied_schedule,
                     step,
                     &actions,
                     &assertions,
@@ -1093,6 +1195,7 @@ where
                 &env,
                 trace.seed,
                 trace.fault_mask,
+                &applied_schedule,
                 step,
                 &actions,
                 &assertions,
@@ -1111,6 +1214,8 @@ where
                     &env,
                     trace.seed,
                     trace.fault_mask,
+                    active_fault_mask,
+                    &applied_schedule,
                     &actions,
                     &assertions,
                     rewind,
@@ -1139,6 +1244,8 @@ where
                 &env,
                 trace.seed,
                 trace.fault_mask,
+                active_fault_mask,
+                &applied_schedule,
                 &actions,
                 &assertions,
                 rewind,
@@ -1156,10 +1263,11 @@ where
         }
 
         if has_always_failure(&assertions) {
-            let ep = Episode::finish_with_faults(
+            let ep = Episode::finish_with_schedule(
                 &env,
                 trace.seed,
                 trace.fault_mask,
+                applied_schedule,
                 actions,
                 &assertions,
                 final_step.max(1),
@@ -1341,6 +1449,7 @@ where
                 &env,
                 task.seed,
                 task.fault_mask,
+                &[],
                 0,
                 &actions,
                 &assertions,
@@ -1350,6 +1459,7 @@ where
                 &env,
                 task.seed,
                 task.fault_mask,
+                &[],
                 0,
                 &actions,
                 &assertions,
@@ -1359,7 +1469,9 @@ where
         }
 
         for (idx, action) in task.prefix_actions.iter().enumerate() {
-            if env.is_terminal() {
+            if env.is_terminal()
+                || !apply_fault_changes_at_step(&mut env, &task.prefix_fault_schedule, idx)
+            {
                 return Err(ExploreError::IllegalPrefixAction {
                     seed: task.seed,
                     step: idx + 1,
@@ -1409,6 +1521,11 @@ where
     let mut policy = policy_factory(task.hold_steps_max);
     policy.on_episode_start(task.seed);
 
+    let mut fault_schedule = task.prefix_fault_schedule.clone();
+    let mut active_fault_mask = fault_schedule
+        .last()
+        .map_or(task.fault_mask, |change| change.fault_mask);
+    let mut nemesis_injections = 0_u64;
     let remaining_episode = config.max_steps_per_episode.saturating_sub(actions.len());
     let suffix_budget = config.branch_steps.min(remaining_episode);
     let branch_step_limit = actions.len() + suffix_budget;
@@ -1421,6 +1538,20 @@ where
     for step_offset in 0..suffix_budget {
         if env.is_terminal() {
             break;
+        }
+        let cur_step = actions.len();
+        if let Some((inject_step, target_mask)) = task.nemesis_inject
+            && cur_step == inject_step
+            && target_mask != active_fault_mask
+            && env.set_fault_mask(target_mask)
+        {
+            active_fault_mask = target_mask;
+            fault_schedule.push(FaultChange {
+                step: cur_step,
+                fault_mask: target_mask,
+            });
+            nemesis_injections += 1;
+            held_lookahead = None;
         }
         legal.clear();
         env.legal_actions(&mut legal);
@@ -1468,6 +1599,7 @@ where
                     rollout_steps,
                     task.seed,
                     task.fault_mask,
+                    &fault_schedule,
                     reuse_via_reset,
                     rewind,
                     start,
@@ -1501,6 +1633,7 @@ where
                 &env,
                 task.seed,
                 task.fault_mask,
+                &fault_schedule,
                 step,
                 &actions,
                 &assertions,
@@ -1512,6 +1645,7 @@ where
             &env,
             task.seed,
             task.fault_mask,
+            &fault_schedule,
             step,
             &actions,
             &assertions,
@@ -1534,6 +1668,8 @@ where
                 &env,
                 task.seed,
                 task.fault_mask,
+                active_fault_mask,
+                &fault_schedule,
                 &actions,
                 &assertions,
                 rewind,
@@ -1553,22 +1689,25 @@ where
             &env,
             task.seed,
             task.fault_mask,
+            active_fault_mask,
+            &fault_schedule,
             &actions,
             &assertions,
             rewind,
         ));
     }
 
-    let episode = Episode::finish_with_faults(
+    let episode = Episode::finish_with_schedule(
         &env,
         task.seed,
         task.fault_mask,
+        fault_schedule,
         actions,
         &assertions,
         branch_step_limit,
     );
 
-    *cached_env = Some((task.seed, task.fault_mask, env));
+    *cached_env = Some((task.seed, active_fault_mask, env));
 
     Ok(BranchResult {
         parent_key: task.parent_key,
@@ -1581,6 +1720,7 @@ where
         new_steps,
         replayed_steps,
         lookahead_probes,
+        nemesis_injections,
         used_snapshot,
     })
 }
@@ -1623,6 +1763,7 @@ fn choose_lookahead_action<E, R, S, F>(
     rollout_steps: usize,
     seed: u64,
     fault_mask: u64,
+    fault_schedule: &[FaultChange],
     reuse_via_reset: bool,
     rewind: &R,
     start: &S,
@@ -1744,14 +1885,36 @@ where
             } else {
                 *env = start(seed, fault_mask);
             }
-            for act in committed_actions {
+            for (idx, act) in committed_actions.iter().enumerate() {
+                let _ = apply_fault_changes_at_step(env, fault_schedule, idx);
                 env.step(act);
             }
+            let _ = apply_fault_changes_at_step(env, fault_schedule, committed_actions.len());
             extra_replays += committed_actions.len() as u64;
         }
     }
 
     (menu[best_action_idx].clone(), probes, extra_replays)
+}
+
+fn sample_dynamic_fault_mask(dynamic_bits: u64, plan_seed: u64) -> u64 {
+    debug_assert!(dynamic_bits != 0);
+    let sampled = Schedule {
+        mix: Mix::Meta,
+        period: None,
+    }
+    .mask(plan_seed ^ 0x6a09_e667_f3bc_c909, 0)
+        & dynamic_bits;
+    if sampled != 0 {
+        sampled
+    } else {
+        let mut bits = dynamic_bits;
+        let pick = SeedRng::new(plan_seed).next_usize(dynamic_bits.count_ones() as usize);
+        for _ in 0..pick {
+            bits &= bits - 1;
+        }
+        bits.isolate_lowest_one()
+    }
 }
 
 fn sample_fault_mask(fault_bits: u64, fresh_counter: u64, plan_seed: u64) -> u64 {
@@ -2088,10 +2251,13 @@ fn cell_weight<A>(
         .saturating_mul(target_bonus)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidate<E: Environment, R: RewindOps<E>>(
     env: &E,
     seed: u64,
     fault_mask: u64,
+    active_fault_mask: u64,
+    fault_schedule: &[FaultChange],
     actions: &[E::Action],
     assertions: &Assertions,
     rewind: &R,
@@ -2110,10 +2276,11 @@ fn build_candidate<E: Environment, R: RewindOps<E>>(
         key: CellKey {
             state_cell,
             reached_hash,
-            fault_mask,
+            fault_mask: active_fault_mask,
         },
         seed,
         fault_mask,
+        fault_schedule: fault_schedule.to_vec(),
         step: actions.len(),
         score: env.score(),
         state_hash: env.state_hash(),
@@ -2132,6 +2299,7 @@ fn record_guidance_improvements<E: Environment>(
     env: &E,
     seed: u64,
     fault_mask: u64,
+    fault_schedule: &[FaultChange],
     step: usize,
     actions: &[E::Action],
     assertions: &Assertions,
@@ -2155,6 +2323,7 @@ fn record_guidance_improvements<E: Environment>(
                     target: stats.target,
                     seed,
                     fault_mask,
+                    fault_schedule: fault_schedule.to_vec(),
                     step,
                     score: env.score(),
                     state_hash: env.state_hash(),
@@ -2179,12 +2348,12 @@ fn merge_guidance_witness<A>(
                 false
             } else {
                 (
-                    candidate.fault_mask != 0,
+                    candidate.effective_fault_mask() != 0,
                     candidate.step,
                     candidate.seed,
                     candidate.state_hash,
                 ) < (
-                    existing.fault_mask != 0,
+                    existing.effective_fault_mask() != 0,
                     existing.step,
                     existing.seed,
                     existing.state_hash,
@@ -2198,10 +2367,12 @@ fn merge_guidance_witness<A>(
     replace
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_step_witnesses<E: Environment>(
     env: &E,
     seed: u64,
     fault_mask: u64,
+    fault_schedule: &[FaultChange],
     step: usize,
     actions: &[E::Action],
     assertions: &Assertions,
@@ -2213,6 +2384,7 @@ fn record_step_witnesses<E: Environment>(
                 marker: marker.clone(),
                 seed,
                 fault_mask,
+                fault_schedule: fault_schedule.to_vec(),
                 step,
                 score: env.score(),
                 state_hash: env.state_hash(),
@@ -2230,12 +2402,12 @@ fn merge_witness<A>(
         // Prefer fault-free witnesses over fault-injected ones, then shortest step.
         Some(existing)
             if (
-                existing.fault_mask != 0,
+                existing.effective_fault_mask() != 0,
                 existing.step,
                 existing.seed,
                 existing.state_hash,
             ) <= (
-                candidate.fault_mask != 0,
+                candidate.effective_fault_mask() != 0,
                 candidate.step,
                 candidate.seed,
                 candidate.state_hash,
@@ -2266,6 +2438,7 @@ fn merge_candidate<A, S>(
         if should_replace {
             existing.seed = cand.seed;
             existing.fault_mask = cand.fault_mask;
+            existing.fault_schedule = cand.fault_schedule;
             existing.step = cand.step;
             existing.score = cand.score;
             existing.state_hash = cand.state_hash;
@@ -2295,6 +2468,7 @@ fn merge_candidate<A, S>(
             cell_id,
             seed: cand.seed,
             fault_mask: cand.fault_mask,
+            fault_schedule: cand.fault_schedule,
             step: cand.step,
             score: cand.score,
             state_hash: cand.state_hash,
@@ -2459,6 +2633,7 @@ mod tests {
             cell_id: key.cell_id(),
             seed: 1,
             fault_mask: 0,
+            fault_schedule: Vec::new(),
             step: 10,
             score,
             state_hash: id,

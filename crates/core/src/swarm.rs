@@ -96,6 +96,12 @@ impl<E: Families> Environment for Swarm<E> {
             },
         )
     }
+    fn fault_catalog() -> Vec<crate::FaultSpec> {
+        E::fault_catalog()
+    }
+    fn set_fault_mask(&mut self, fault_mask: u64) -> bool {
+        self.inner.set_fault_mask(fault_mask)
+    }
     fn reset(&mut self, seed: u64, fault_mask: u64) {
         self.inner.reset(seed, fault_mask);
         self.seed = seed;

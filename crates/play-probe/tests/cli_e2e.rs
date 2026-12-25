@@ -831,3 +831,221 @@ fn triage_buckets_findings_minimizes_and_records_blame() {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn named_fault_catalog_nemesis_and_fault_stripping_triage_end_to_end() {
+    use play_probe::cli::{
+        FaultFilter, QueryFilter, episode_has_tag_with_faults, parse_fault_spec_mask,
+    };
+    use play_probe_core::{Environment, FaultSpec, Snapshot};
+
+    const FAULT_DECOY: u64 = 1 << 0;
+    const FAULT_HARD: u64 = 1 << 1;
+    const FAULT_SPIKE: u64 = 1 << 2;
+
+    #[derive(Clone, Debug)]
+    struct NamedFaultEnv {
+        steps: usize,
+        depth: u8,
+        fault_mask: u64,
+        failed: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    enum Act {
+        Idle,
+        Step,
+    }
+
+    impl Environment for NamedFaultEnv {
+        type Action = Act;
+        fn from_seed(seed: u64) -> Self {
+            Self::from_seed_with_faults(seed, 0)
+        }
+        fn from_seed_with_faults(_seed: u64, fault_mask: u64) -> Self {
+            Self {
+                steps: 0,
+                depth: 0,
+                fault_mask,
+                failed: false,
+            }
+        }
+        fn fault_catalog() -> Vec<FaultSpec> {
+            vec![
+                FaultSpec::static_fault(0, "decoy"),
+                FaultSpec::static_fault(1, "hard_mode"),
+                FaultSpec::dynamic_fault(2, "lag_spike"),
+            ]
+        }
+        fn set_fault_mask(&mut self, fault_mask: u64) -> bool {
+            // Only allow toggling the dynamic bit live.
+            let static_bits = FAULT_DECOY | FAULT_HARD;
+            if (fault_mask & static_bits) != (self.fault_mask & static_bits) {
+                return false;
+            }
+            self.fault_mask = fault_mask;
+            true
+        }
+        fn legal_actions(&self, out: &mut Vec<Act>) {
+            out.push(Act::Idle);
+            out.push(Act::Step);
+        }
+        fn step(&mut self, action: &Act) {
+            if *action == Act::Step {
+                self.depth = self.depth.saturating_add(1);
+                if self.depth >= 3
+                    && (self.fault_mask & FAULT_HARD) != 0
+                    && (self.fault_mask & FAULT_SPIKE) != 0
+                {
+                    self.failed = true;
+                }
+            }
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.failed || self.steps >= 12
+        }
+        fn score(&self) -> f64 {
+            f64::from(self.depth)
+        }
+        fn coverage_cell(&self) -> Option<u64> {
+            Some(u64::from(self.depth))
+        }
+        fn state_hash(&self) -> u64 {
+            (u64::from(self.depth) << 16)
+                ^ ((self.steps as u64) << 4)
+                ^ (self.fault_mask << 1)
+                ^ u64::from(self.failed)
+        }
+    }
+
+    impl Snapshot for NamedFaultEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let check = |env: &NamedFaultEnv, a: &mut Assertions| {
+        a.always("no_spike_crash", !env.failed);
+        a.sometimes("reached_depth_3", env.depth >= 3);
+    };
+    let adapter_meta = AdapterMeta::new("named_fault_env", "0.1.0");
+
+    // Verify `run --fault-mask decoy,hard_mode,lag_spike --triage` strips `decoy` automatically.
+    let run_dir = temp_out_dir("named-fault-run");
+    let run_code = run_snapshot_cli_from::<NamedFaultEnv, _>(
+        args(&[
+            "play-probe",
+            "run",
+            "--seed",
+            "0",
+            "--episodes",
+            "6",
+            "--max-steps",
+            "10",
+            "--fault-mask",
+            "decoy,hard_mode,lag_spike",
+            "--triage",
+            "--out",
+            run_dir.to_str().unwrap(),
+        ]),
+        adapter_meta.clone(),
+        check,
+    );
+    assert_eq!(run_code, exit_code::ASSERTION_FAILED);
+    let run_summary: Summary =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(run_summary.faults.len(), 3);
+    assert_eq!(
+        parse_fault_spec_mask("all", &run_summary.faults).unwrap(),
+        0b111
+    );
+    assert_eq!(
+        parse_fault_spec_mask("dynamic", &run_summary.faults).unwrap(),
+        FAULT_SPIKE
+    );
+    let finding = &run_summary.findings[0];
+    assert_eq!(finding.fault_mask, 0b111);
+    assert_eq!(finding.minimized_fault_mask, Some(FAULT_HARD | FAULT_SPIKE));
+    let min_rel = finding
+        .minimized_trace_file
+        .as_deref()
+        .expect("minimized trace must be saved when decoy fault is stripped");
+    let min_code = run_snapshot_cli_from::<NamedFaultEnv, _>(
+        args(&[
+            "play-probe",
+            "replay",
+            run_dir.join(min_rel).to_str().unwrap(),
+            "--blame",
+        ]),
+        adapter_meta.clone(),
+        check,
+    );
+    assert_eq!(min_code, exit_code::ASSERTION_FAILED);
+
+    // Verify `explore --fault-bits all` automatically enables dynamic `lag_spike` nemesis,
+    // produces named `fault:hard_mode` / `fault:lag_spike` clues, and supports named query tags.
+    let exp_dir = temp_out_dir("named-fault-explore");
+    let exp_code = run_snapshot_cli_from::<NamedFaultEnv, _>(
+        args(&[
+            "play-probe",
+            "explore",
+            "--seed",
+            "0",
+            "--episodes",
+            "4",
+            "--max-steps",
+            "12",
+            "--branches",
+            "48",
+            "--branch-steps",
+            "6",
+            "--wave-size",
+            "8",
+            "--fault-bits",
+            "all",
+            "--triage",
+            "--out",
+            exp_dir.to_str().unwrap(),
+        ]),
+        adapter_meta.clone(),
+        check,
+    );
+    assert_eq!(exp_code, exit_code::ASSERTION_FAILED);
+
+    let exp_summary: Summary =
+        serde_json::from_str(&fs::read_to_string(exp_dir.join("summary.json")).unwrap()).unwrap();
+    let exp = exp_summary.exploration.as_ref().unwrap();
+    assert!(exp.nemesis_injections > 0);
+    assert!(exp_summary.correlations.iter().any(|c| {
+        c.clues
+            .iter()
+            .any(|clue| clue.tag == "fault:hard_mode" || clue.tag == "fault:lag_spike")
+    }));
+    let named_filter = QueryFilter {
+        has: Some("fault:hard_mode".to_owned()),
+        without: None,
+        outcome: None,
+        reason: None,
+        faults: FaultFilter::Active,
+    };
+    assert!(
+        exp_summary
+            .episodes
+            .iter()
+            .any(|ep| named_filter.matches_with_faults(ep, &exp_summary.faults))
+    );
+    assert!(
+        exp_summary
+            .episodes
+            .iter()
+            .any(|ep| episode_has_tag_with_faults(ep, "fault:dynamic", &exp_summary.faults))
+    );
+
+    let _ = fs::remove_dir_all(&run_dir);
+    let _ = fs::remove_dir_all(&exp_dir);
+}

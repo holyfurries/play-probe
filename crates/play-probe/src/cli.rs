@@ -9,9 +9,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use play_probe_core::{
-    Assertions, CampaignConfig, Environment, Episode, GuidanceDirection, Outcome, PropertyKind,
-    Snapshot, find_divergence_decision, minimize_failure, replay_checked_with_faults,
-    run_campaign_parallel_with,
+    Assertions, CampaignConfig, DivergenceReport, Environment, Episode, FaultChange,
+    GuidanceDirection, MinimizedFailure, Outcome, PropertyKind, Snapshot,
+    apply_fault_changes_at_step, find_divergence_decision_snapshotted,
+    find_divergence_decision_with_schedule, minimize_failing_trace,
+    minimize_failing_trace_snapshotted, replay_checked_with_schedule, run_campaign_parallel_with,
 };
 use play_probe_policies::explore::{
     CorpusTrace, ExploreConfig, ExploreError, ExploreReport, GuidanceWitness, StrategyArmStats,
@@ -86,11 +88,142 @@ pub struct BlameSummary {
     pub steps_scanned: usize,
 }
 
+/// Serializable fault descriptor persisted in `summary.json` for offline query/dashboard tools.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultInfo {
+    pub bit: u8,
+    pub name: String,
+    #[serde(default)]
+    pub dynamic: bool,
+}
+
+/// Build the sorted fault catalog metadata exposed by `E::fault_catalog()`.
+pub fn fault_catalog_info<E: Environment>() -> Vec<FaultInfo> {
+    let mut out: Vec<FaultInfo> = E::fault_catalog()
+        .into_iter()
+        .filter(|spec| spec.bit < 64)
+        .map(|spec| FaultInfo {
+            bit: spec.bit,
+            name: spec.name.to_owned(),
+            dynamic: spec.dynamic,
+        })
+        .collect();
+    out.sort_by_key(|info| info.bit);
+    out.dedup_by_key(|info| info.bit);
+    out
+}
+
+/// Parse a CLI fault specification into a bitmask.
+///
+/// Accepts decimal (`6`), hex (`0x3f`), `all`, `dynamic`, or comma-separated
+/// fault names / `bit_N` / `fault:<name>` tokens resolved against `catalog`.
+pub fn parse_fault_spec_mask(input: &str, catalog: &[FaultInfo]) -> Result<u64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(0);
+    }
+    if let Ok(raw) = parse_u64_radix(trimmed) {
+        return Ok(raw);
+    }
+    let mut mask = 0_u64;
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(raw) = parse_u64_radix(token) {
+            mask |= raw;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let norm = lower.strip_prefix("fault:").unwrap_or(&lower);
+        if norm == "none" {
+            continue;
+        }
+        if norm == "all" {
+            if catalog.is_empty() {
+                return Err(
+                    "fault spec \"all\" requires an adapter fault_catalog (or pass a hex mask like 0x3f)"
+                        .to_owned(),
+                );
+            }
+            for info in catalog {
+                if info.bit < 64 {
+                    mask |= 1_u64 << info.bit;
+                }
+            }
+            continue;
+        }
+        if norm == "dynamic" {
+            for info in catalog {
+                if info.dynamic && info.bit < 64 {
+                    mask |= 1_u64 << info.bit;
+                }
+            }
+            continue;
+        }
+        if let Some(bit_str) = norm.strip_prefix("bit_")
+            && let Ok(bit) = bit_str.parse::<u8>()
+            && bit < 64
+        {
+            mask |= 1_u64 << bit;
+            continue;
+        }
+        if let Some(info) = catalog.iter().find(|f| f.name.eq_ignore_ascii_case(norm)) {
+            if info.bit < 64 {
+                mask |= 1_u64 << info.bit;
+            }
+            continue;
+        }
+        let available: Vec<&str> = catalog.iter().map(|f| f.name.as_str()).collect();
+        if available.is_empty() {
+            return Err(format!(
+                "unknown fault token {token:?} (expected decimal, 0x... hex, or bit_N)"
+            ));
+        }
+        return Err(format!(
+            "unknown fault token {token:?} (available: {}, all, dynamic, bit_N, or 0x...)",
+            available.join(", ")
+        ));
+    }
+    Ok(mask)
+}
+
+/// Format a fault bitmask with human-readable catalog names when available.
+pub fn format_fault_mask(mask: u64, catalog: &[FaultInfo]) -> String {
+    if mask == 0 {
+        return "0".to_owned();
+    }
+    if catalog.is_empty() {
+        return format!("{mask:#x}");
+    }
+    let mut names = Vec::new();
+    let mut matched_any = false;
+    for bit in 0..64_u8 {
+        if (mask & (1_u64 << bit)) == 0 {
+            continue;
+        }
+        if let Some(info) = catalog.iter().find(|f| f.bit == bit) {
+            names.push(info.name.clone());
+            matched_any = true;
+        } else {
+            names.push(format!("bit_{bit}"));
+        }
+    }
+    if matched_any {
+        format!("{mask:#x} ({})", names.join(", "))
+    } else {
+        format!("{mask:#x}")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FindingSummary {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub first_failing_step: usize,
     pub failed_assertions: Vec<String>,
     pub final_hash: u64,
@@ -101,6 +234,10 @@ pub struct FindingSummary {
     pub affected_seeds: usize,
     #[serde(default)]
     pub minimized_steps: Option<usize>,
+    #[serde(default)]
+    pub minimized_fault_mask: Option<u64>,
+    #[serde(default)]
+    pub simplified_actions: Option<usize>,
     #[serde(default)]
     pub minimized_trace_file: Option<String>,
     #[serde(default)]
@@ -113,6 +250,8 @@ pub struct WitnessSummary {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
     pub score: f64,
     pub final_hash: u64,
@@ -125,6 +264,8 @@ pub struct CellSummary {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub step: usize,
     pub score: f64,
     pub visits: u64,
@@ -145,6 +286,8 @@ pub struct ExplorationSummary {
     pub snapshot_restores: u64,
     #[serde(default)]
     pub lookahead_probes: u64,
+    #[serde(default)]
+    pub nemesis_injections: u64,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
@@ -226,6 +369,8 @@ pub struct EpisodeSummary {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub outcome: Outcome,
     #[serde(default)]
     pub reason: Option<String>,
@@ -239,6 +384,15 @@ pub struct EpisodeSummary {
     #[serde(default)]
     pub metrics: BTreeMap<String, f64>,
     pub failures: Vec<String>,
+}
+
+impl EpisodeSummary {
+    /// Union of the starting `fault_mask` and every mid-episode fault transition.
+    pub fn effective_fault_mask(&self) -> u64 {
+        self.fault_schedule
+            .iter()
+            .fold(self.fault_mask, |acc, change| acc | change.fault_mask)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -261,6 +415,8 @@ pub struct Summary {
     pub score_mean: f64,
     #[serde(default)]
     pub score_max: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<FaultInfo>,
     #[serde(default)]
     pub properties: Vec<PropertySummary>,
     #[serde(default)]
@@ -291,6 +447,8 @@ pub struct SavedTrace<A> {
     pub seed: u64,
     #[serde(default)]
     pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
     pub first_failing_step: Option<usize>,
     pub failed_assertions: Vec<String>,
     pub final_hash: u64,
@@ -317,15 +475,19 @@ pub enum FaultFilter {
 
 impl QueryFilter {
     pub fn matches(&self, ep: &EpisodeSummary) -> bool {
+        self.matches_with_faults(ep, &[])
+    }
+
+    pub fn matches_with_faults(&self, ep: &EpisodeSummary, faults: &[FaultInfo]) -> bool {
         if let Some(ref tag) = self.has
             && !tag.is_empty()
-            && !episode_has_tag(ep, tag)
+            && !episode_has_tag_with_faults(ep, tag, faults)
         {
             return false;
         }
         if let Some(ref tag) = self.without
             && !tag.is_empty()
-            && episode_has_tag(ep, tag)
+            && episode_has_tag_with_faults(ep, tag, faults)
         {
             return false;
         }
@@ -346,10 +508,11 @@ impl QueryFilter {
                 return false;
             }
         }
+        let eff = ep.effective_fault_mask();
         match self.faults {
             FaultFilter::Any => true,
-            FaultFilter::None => ep.fault_mask == 0,
-            FaultFilter::Active => ep.fault_mask != 0,
+            FaultFilter::None => eff == 0 && ep.fault_schedule.is_empty(),
+            FaultFilter::Active => eff != 0 || !ep.fault_schedule.is_empty(),
         }
     }
 }
@@ -357,23 +520,39 @@ impl QueryFilter {
 /// Returns true if an episode contains `tag` as a reached `sometimes` property,
 /// a diagnostic `event`, a failed `always` assertion, or a `fault:bit_N` flag.
 pub fn episode_has_tag(ep: &EpisodeSummary, tag: &str) -> bool {
+    episode_has_tag_with_faults(ep, tag, &[])
+}
+
+/// Returns true if an episode matches `tag`, resolving named `fault:<name>`
+/// tags via `faults` across both starting and mid-episode fault schedules.
+pub fn episode_has_tag_with_faults(ep: &EpisodeSummary, tag: &str, faults: &[FaultInfo]) -> bool {
     if ep.reached.iter().any(|name| name == tag)
         || ep.events.contains_key(tag)
         || ep.failures.iter().any(|name| name == tag)
     {
         return true;
     }
+    let eff = ep.effective_fault_mask();
     if tag == "fault:any" {
-        return ep.fault_mask != 0;
+        return eff != 0 || !ep.fault_schedule.is_empty();
     }
     if tag == "fault:none" {
-        return ep.fault_mask == 0;
+        return eff == 0 && ep.fault_schedule.is_empty();
+    }
+    if tag == "fault:dynamic" {
+        return !ep.fault_schedule.is_empty();
     }
     if let Some(bit_str) = tag.strip_prefix("fault:bit_")
         && let Ok(bit) = bit_str.parse::<u32>()
         && bit < 64
     {
-        return (ep.fault_mask & (1_u64 << bit)) != 0;
+        return (eff & (1_u64 << bit)) != 0;
+    }
+    if let Some(name) = tag.strip_prefix("fault:")
+        && let Some(info) = faults.iter().find(|f| f.name.eq_ignore_ascii_case(name))
+        && info.bit < 64
+    {
+        return (eff & (1_u64 << info.bit)) != 0;
     }
     false
 }
@@ -402,7 +581,7 @@ pub fn run_query_dir(root: &Path, filter: &QueryFilter, limit: usize) -> i32 {
     let matched: Vec<&EpisodeSummary> = summary
         .episodes
         .iter()
-        .filter(|ep| filter.matches(ep))
+        .filter(|ep| filter.matches_with_faults(ep, &summary.faults))
         .collect();
     let total = summary.episodes.len();
     let pct = if total > 0 {
@@ -418,10 +597,11 @@ pub fn run_query_dir(root: &Path, filter: &QueryFilter, limit: usize) -> i32 {
         root.display()
     );
     for ep in matched.iter().take(limit) {
+        let fault_label = format_fault_mask(ep.effective_fault_mask(), &summary.faults);
         println!(
-            "  seed={} faults={:#x} outcome={:?} steps={} score={:.2} reached={:?} events={:?} failures={:?}",
+            "  seed={} faults={} outcome={:?} steps={} score={:.2} reached={:?} events={:?} failures={:?}",
             ep.seed,
-            ep.fault_mask,
+            fault_label,
             ep.outcome,
             ep.steps,
             ep.score,
@@ -735,9 +915,9 @@ enum Command {
         /// Maximum sticky action hold steps (1 = uniform random).
         #[arg(long, default_value_t = 1)]
         sticky: usize,
-        /// Fixed fault-injection bitmask (decimal or `0x...` hex; 0 = fault-free).
-        #[arg(long, default_value_t = 0, value_parser = parse_u64_radix)]
-        fault_mask: u64,
+        /// Fixed fault-injection mask (decimal, `0x...` hex, `all`, or comma-separated fault names).
+        #[arg(long, default_value = "0")]
+        fault_mask: String,
         /// Optional trained PolicyCheckpoint JSON to evaluate instead of random exploration.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
@@ -777,9 +957,12 @@ enum Command {
         /// Disable Swarm action-family masking even if the adapter tags action families.
         #[arg(long)]
         no_swarm: bool,
-        /// Bitset of deterministic fault-injection flags to sample across roots (decimal or `0x...`).
-        #[arg(long, default_value_t = 0, value_parser = parse_u64_radix)]
-        fault_bits: u64,
+        /// Fault flags to sample across roots (decimal, `0x...` hex, `all`, or comma-separated fault names).
+        #[arg(long, default_value = "0")]
+        fault_bits: String,
+        /// Dynamic fault flags eligible for mid-run nemesis injection (defaults to dynamic bits in `--fault-bits`).
+        #[arg(long)]
+        dynamic_fault_bits: Option<String>,
         /// Disable in-memory snapshot fast-path on `Snapshot` targets (forces prefix replay).
         #[arg(long)]
         no_snapshots: bool,
@@ -943,7 +1126,170 @@ where
     ExitCode::from(code as u8)
 }
 
-/// Testable entry point for `Snapshot` targets (enables O(1) snapshot rewinds in `explore`).
+trait TriageOps<E: Environment> {
+    fn minimize<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        max_attempts: usize,
+        check: &mut F,
+    ) -> Option<MinimizedFailure<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions);
+
+    fn blame<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        max_lookback: usize,
+        check: &mut F,
+    ) -> Option<DivergenceReport<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions);
+}
+
+struct NoSnapTriage;
+
+impl<E: Environment> TriageOps<E> for NoSnapTriage {
+    fn minimize<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        max_attempts: usize,
+        check: &mut F,
+    ) -> Option<MinimizedFailure<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions),
+    {
+        minimize_failing_trace::<E, F>(
+            seed,
+            fault_mask,
+            fault_schedule,
+            actions,
+            max_attempts,
+            check,
+        )
+    }
+
+    fn blame<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        max_lookback: usize,
+        check: &mut F,
+    ) -> Option<DivergenceReport<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions),
+    {
+        find_divergence_decision_with_schedule::<E, F>(
+            seed,
+            fault_mask,
+            fault_schedule,
+            actions,
+            max_lookback,
+            check,
+        )
+    }
+}
+
+struct SnapTriage;
+
+impl<E: Snapshot> TriageOps<E> for SnapTriage {
+    fn minimize<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        max_attempts: usize,
+        check: &mut F,
+    ) -> Option<MinimizedFailure<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions),
+    {
+        minimize_failing_trace_snapshotted::<E, F>(
+            seed,
+            fault_mask,
+            fault_schedule,
+            actions,
+            max_attempts,
+            check,
+        )
+    }
+
+    fn blame<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        max_lookback: usize,
+        check: &mut F,
+    ) -> Option<DivergenceReport<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions),
+    {
+        find_divergence_decision_snapshotted::<E, F>(
+            seed,
+            fault_mask,
+            fault_schedule,
+            actions,
+            max_lookback,
+            check,
+        )
+    }
+}
+
+fn resolve_fault_bits_pair(
+    fault_bits_spec: &str,
+    dynamic_spec: Option<&str>,
+    catalog: &[FaultInfo],
+) -> Result<(u64, u64), i32> {
+    let fault_bits = match parse_fault_spec_mask(fault_bits_spec, catalog) {
+        Ok(mask) => mask,
+        Err(err) => {
+            eprintln!("runner error: invalid --fault-bits: {err}");
+            return Err(exit_code::RUNNER_ERROR);
+        }
+    };
+    let dynamic_bits = match dynamic_spec {
+        Some(spec) => match parse_fault_spec_mask(spec, catalog) {
+            Ok(mask) => mask,
+            Err(err) => {
+                eprintln!("runner error: invalid --dynamic-fault-bits: {err}");
+                return Err(exit_code::RUNNER_ERROR);
+            }
+        },
+        None => {
+            let catalog_dynamic = catalog.iter().fold(0_u64, |acc, info| {
+                if info.dynamic && info.bit < 64 {
+                    acc | (1_u64 << info.bit)
+                } else {
+                    acc
+                }
+            });
+            fault_bits & catalog_dynamic
+        }
+    };
+    Ok((fault_bits, dynamic_bits))
+}
+
+/// Testable entry point for `Snapshot` targets (enables O(1) snapshot rewinds in `explore`,
+/// snapshot-accelerated triage/shrinking, and snapshot-accelerated counterfactual blame).
 pub fn run_snapshot_cli_from<E, F>(
     args: impl IntoIterator<Item = OsString>,
     meta: AdapterMeta,
@@ -966,6 +1312,7 @@ where
         }
     };
 
+    let catalog = fault_catalog_info::<E>();
     match cli.command {
         Command::Explore {
             seed,
@@ -979,6 +1326,7 @@ where
             max_hold,
             no_swarm,
             fault_bits,
+            dynamic_fault_bits,
             no_snapshots,
             lookahead,
             lookahead_horizon,
@@ -990,6 +1338,12 @@ where
             out,
             workers,
         } => {
+            let (fault_bits_mask, dynamic_bits_mask) =
+                match resolve_fault_bits_pair(&fault_bits, dynamic_fault_bits.as_deref(), &catalog)
+                {
+                    Ok(pair) => pair,
+                    Err(code) => return code,
+                };
             let config = match parse_explore_config(
                 seed,
                 episodes,
@@ -1001,7 +1355,8 @@ where
                 checkpoint_interval,
                 max_hold,
                 !no_swarm,
-                fault_bits,
+                fault_bits_mask,
+                dynamic_bits_mask,
                 lookahead,
                 lookahead_horizon,
                 lookahead_pct,
@@ -1017,7 +1372,15 @@ where
                 Err(code) => return code,
             };
             if no_snapshots {
-                execute_explore::<E, F>(&meta, &config, &corpus_traces, &out, triage, &check)
+                execute_explore::<E, NoSnapTriage, F>(
+                    &meta,
+                    &config,
+                    &corpus_traces,
+                    &out,
+                    triage,
+                    &NoSnapTriage,
+                    &check,
+                )
             } else {
                 execute_explore_snapshotted::<E, F>(
                     &meta,
@@ -1029,7 +1392,7 @@ where
                 )
             }
         }
-        other => dispatch_common::<E, F>(other, &meta, &check),
+        other => dispatch_common::<E, SnapTriage, F>(other, &meta, &SnapTriage, &check),
     }
 }
 
@@ -1056,6 +1419,7 @@ where
         }
     };
 
+    let catalog = fault_catalog_info::<E>();
     match cli.command {
         Command::Run {
             seed,
@@ -1068,6 +1432,13 @@ where
             checkpoint: Some(ckpt_path),
             triage,
         } => {
+            let fault_mask = match parse_fault_spec_mask(&fault_mask, &catalog) {
+                Ok(mask) => mask,
+                Err(err) => {
+                    eprintln!("runner error: invalid --fault-mask: {err}");
+                    return exit_code::RUNNER_ERROR;
+                }
+            };
             let raw = match fs::read_to_string(&ckpt_path) {
                 Ok(raw) => raw,
                 Err(err) => {
@@ -1108,9 +1479,17 @@ where
             for ep in &mut report.episodes {
                 ep.fault_mask = fault_mask;
             }
-            finalize_run::<E, F>(&meta, &config, &out, report, triage, &check)
+            finalize_run::<E, NoSnapTriage, F>(
+                &meta,
+                &config,
+                &out,
+                report,
+                triage,
+                &NoSnapTriage,
+                &check,
+            )
         }
-        other => dispatch_common::<E, F>(other, &meta, &check),
+        other => dispatch_common::<E, NoSnapTriage, F>(other, &meta, &NoSnapTriage, &check),
     }
 }
 
@@ -1137,7 +1516,7 @@ where
         }
     };
 
-    dispatch_common::<E, F>(cli.command, &meta, &check)
+    dispatch_common::<E, NoSnapTriage, F>(cli.command, &meta, &NoSnapTriage, &check)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1153,6 +1532,7 @@ fn parse_explore_config(
     max_hold: usize,
     swarm: bool,
     fault_bits: u64,
+    dynamic_fault_bits: u64,
     lookahead_samples: usize,
     lookahead_horizon: usize,
     lookahead_percent: u8,
@@ -1194,6 +1574,7 @@ fn parse_explore_config(
         max_hold_steps: max_hold,
         swarm,
         fault_bits,
+        dynamic_fault_bits,
         lookahead_samples,
         lookahead_horizon,
         lookahead_percent,
@@ -1203,12 +1584,14 @@ fn parse_explore_config(
     })
 }
 
-fn dispatch_common<E, F>(command: Command, meta: &AdapterMeta, check: &F) -> i32
+fn dispatch_common<E, T, F>(command: Command, meta: &AdapterMeta, triage_ops: &T, check: &F) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions) + Sync,
 {
+    let catalog = fault_catalog_info::<E>();
     match command {
         Command::Run {
             checkpoint: Some(_),
@@ -1227,9 +1610,19 @@ where
             fault_mask,
             checkpoint: None,
             triage,
-        } => execute_run::<E, F>(
-            meta, seed, episodes, max_steps, workers, sticky, fault_mask, &out, triage, check,
-        ),
+        } => {
+            let fault_mask = match parse_fault_spec_mask(&fault_mask, &catalog) {
+                Ok(mask) => mask,
+                Err(err) => {
+                    eprintln!("runner error: invalid --fault-mask: {err}");
+                    return exit_code::RUNNER_ERROR;
+                }
+            };
+            execute_run::<E, T, F>(
+                meta, seed, episodes, max_steps, workers, sticky, fault_mask, &out, triage,
+                triage_ops, check,
+            )
+        }
         Command::Explore {
             seed,
             episodes,
@@ -1242,6 +1635,7 @@ where
             max_hold,
             no_swarm,
             fault_bits,
+            dynamic_fault_bits,
             no_snapshots: _,
             lookahead,
             lookahead_horizon,
@@ -1253,6 +1647,12 @@ where
             out,
             workers,
         } => {
+            let (fault_bits_mask, dynamic_bits_mask) =
+                match resolve_fault_bits_pair(&fault_bits, dynamic_fault_bits.as_deref(), &catalog)
+                {
+                    Ok(pair) => pair,
+                    Err(code) => return code,
+                };
             let config = match parse_explore_config(
                 seed,
                 episodes,
@@ -1264,7 +1664,8 @@ where
                 checkpoint_interval,
                 max_hold,
                 !no_swarm,
-                fault_bits,
+                fault_bits_mask,
+                dynamic_bits_mask,
                 lookahead,
                 lookahead_horizon,
                 lookahead_pct,
@@ -1279,7 +1680,15 @@ where
                 Ok(traces) => traces,
                 Err(code) => return code,
             };
-            execute_explore::<E, F>(meta, &config, &corpus_traces, &out, triage, check)
+            execute_explore::<E, T, F>(
+                meta,
+                &config,
+                &corpus_traces,
+                &out,
+                triage,
+                triage_ops,
+                check,
+            )
         }
         Command::Replay {
             trace,
@@ -1287,13 +1696,14 @@ where
             max_minimize_attempts,
             blame,
             blame_lookback,
-        } => execute_replay::<E, F>(
+        } => execute_replay::<E, T, F>(
             meta,
             &trace,
             minimize,
             max_minimize_attempts,
             blame,
             blame_lookback,
+            triage_ops,
             check,
         ),
         Command::Inspect {
@@ -1302,7 +1712,16 @@ where
             try_actions,
             blame,
             blame_lookback,
-        } => execute_inspect::<E, F>(meta, &trace, at, &try_actions, blame, blame_lookback, check),
+        } => execute_inspect::<E, T, F>(
+            meta,
+            &trace,
+            at,
+            &try_actions,
+            blame,
+            blame_lookback,
+            triage_ops,
+            check,
+        ),
         Command::Diff {
             root,
             baseline,
@@ -1347,7 +1766,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_run<E, F>(
+fn execute_run<E, T, F>(
     meta: &AdapterMeta,
     seed: u64,
     episodes: u64,
@@ -1357,11 +1776,13 @@ fn execute_run<E, F>(
     fault_mask: u64,
     out_dir: &Path,
     triage: bool,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions) + Sync,
 {
     if sticky == 0 {
@@ -1393,7 +1814,7 @@ where
     for ep in &mut report.episodes {
         ep.fault_mask = fault_mask;
     }
-    finalize_run::<E, F>(meta, &config, out_dir, report, triage, check)
+    finalize_run::<E, T, F>(meta, &config, out_dir, report, triage, triage_ops, check)
 }
 
 fn collect_trace_files(path: &Path) -> Result<Vec<PathBuf>, i32> {
@@ -1470,23 +1891,26 @@ fn load_corpus_traces<A: DeserializeOwned>(
         traces.push(CorpusTrace {
             seed: saved.seed,
             fault_mask: saved.fault_mask,
+            fault_schedule: saved.fault_schedule,
             actions: saved.actions,
         });
     }
     Ok(traces)
 }
 
-fn execute_explore<E, F>(
+fn execute_explore<E, T, F>(
     meta: &AdapterMeta,
     config: &ExploreConfig,
     corpus: &[CorpusTrace<E::Action>],
     out_dir: &Path,
     triage: bool,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq + Send,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions) + Sync,
 {
     let report =
@@ -1498,7 +1922,7 @@ where
                 return exit_code::REPLAY_DIVERGENCE;
             }
         };
-    finalize_explore::<E, F>(meta, config, out_dir, report, triage, check)
+    finalize_explore::<E, T, F>(meta, config, out_dir, report, triage, triage_ops, check)
 }
 
 fn execute_explore_snapshotted<E, F>(
@@ -1527,7 +1951,7 @@ where
             return exit_code::REPLAY_DIVERGENCE;
         }
     };
-    finalize_explore::<E, F>(meta, config, out_dir, report, triage, check)
+    finalize_explore::<E, SnapTriage, F>(meta, config, out_dir, report, triage, &SnapTriage, check)
 }
 
 struct ArtifactBundle<'a, A> {
@@ -1560,19 +1984,28 @@ fn prepare_output_dir(out_dir: &Path, manifest: &Manifest) -> Result<(), i32> {
     Ok(())
 }
 
-fn write_summary_and_report<E, F>(
+fn write_summary_and_report<E, T, F>(
     meta: &AdapterMeta,
     out_dir: &Path,
     bundle: ArtifactBundle<'_, E::Action>,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
-    let findings = match save_findings::<E, F>(meta, out_dir, bundle.episodes, bundle.triage, check)
-    {
+    let faults = fault_catalog_info::<E>();
+    let findings = match save_findings::<E, T, F>(
+        meta,
+        out_dir,
+        bundle.episodes,
+        bundle.triage,
+        triage_ops,
+        check,
+    ) {
         Ok(findings) => findings,
         Err(code) => return code,
     };
@@ -1585,7 +2018,7 @@ where
     );
     let events = summarize_events(bundle.assertions, bundle.episodes);
     let episodes = summarize_episodes(bundle.episodes);
-    let correlations = compute_failure_correlations(&episodes);
+    let correlations = compute_failure_correlations_with_faults(&episodes, &faults);
     let count = |outcome| {
         bundle
             .episodes
@@ -1617,6 +2050,7 @@ where
         score_min: bundle.score_min,
         score_mean: bundle.score_mean,
         score_max: bundle.score_max,
+        faults: faults.clone(),
         properties,
         guidance: guidance.clone(),
         events,
@@ -1638,6 +2072,7 @@ where
         bundle.episodes_run,
         timed_out,
         no_actions,
+        &faults,
         &findings,
         &guidance,
         &correlations,
@@ -1645,17 +2080,19 @@ where
     )
 }
 
-fn finalize_run<E, F>(
+fn finalize_run<E, T, F>(
     meta: &AdapterMeta,
     config: &CampaignConfig,
     out_dir: &Path,
     report: play_probe_core::CampaignReport<E::Action>,
     triage: bool,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
     let manifest = Manifest {
@@ -1676,7 +2113,7 @@ where
         Err(code) => return code,
     };
 
-    write_summary_and_report::<E, F>(
+    write_summary_and_report::<E, T, F>(
         meta,
         out_dir,
         ArtifactBundle {
@@ -1692,21 +2129,25 @@ where
             exploration: None,
             triage,
         },
+        triage_ops,
         check,
     )
 }
 
-fn finalize_explore<E, F>(
+#[allow(clippy::too_many_arguments)]
+fn finalize_explore<E, T, F>(
     meta: &AdapterMeta,
     config: &ExploreConfig,
     out_dir: &Path,
     report: ExploreReport<E::Action>,
     triage: bool,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
     let manifest = Manifest {
@@ -1734,6 +2175,7 @@ where
             adapter_version: meta.adapter_version.clone(),
             seed: witness.seed,
             fault_mask: witness.fault_mask,
+            fault_schedule: witness.fault_schedule.clone(),
             first_failing_step: None,
             failed_assertions: Vec::new(),
             final_hash: witness.state_hash,
@@ -1747,6 +2189,7 @@ where
             marker: witness.marker.clone(),
             seed: witness.seed,
             fault_mask: witness.fault_mask,
+            fault_schedule: witness.fault_schedule.clone(),
             step: witness.step,
             score: witness.score,
             final_hash: witness.state_hash,
@@ -1765,6 +2208,7 @@ where
             adapter_version: meta.adapter_version.clone(),
             seed: gw.seed,
             fault_mask: gw.fault_mask,
+            fault_schedule: gw.fault_schedule.clone(),
             first_failing_step: None,
             failed_assertions: Vec::new(),
             final_hash: gw.state_hash,
@@ -1789,6 +2233,7 @@ where
                 adapter_version: meta.adapter_version.clone(),
                 seed: cell.seed,
                 fault_mask: cell.fault_mask,
+                fault_schedule: cell.fault_schedule.clone(),
                 first_failing_step: None,
                 failed_assertions: Vec::new(),
                 final_hash: cell.state_hash,
@@ -1806,6 +2251,7 @@ where
             cell_id: cell_id_hex,
             seed: cell.seed,
             fault_mask: cell.fault_mask,
+            fault_schedule: cell.fault_schedule.clone(),
             step: cell.step,
             score: cell.score,
             visits: cell.visits,
@@ -1824,6 +2270,7 @@ where
         replayed_steps: report.replayed_steps,
         snapshot_restores: report.snapshot_restores,
         lookahead_probes: report.lookahead_probes,
+        nemesis_injections: report.nemesis_injections,
         elapsed_ms: report.elapsed_ms,
         corpus_traces: report.corpus.traces_loaded,
         corpus_cells_seeded: report.corpus.cells_seeded,
@@ -1833,7 +2280,7 @@ where
         frontier,
     };
 
-    write_summary_and_report::<E, F>(
+    write_summary_and_report::<E, T, F>(
         meta,
         out_dir,
         ArtifactBundle {
@@ -1849,25 +2296,29 @@ where
             exploration: Some(exploration),
             triage,
         },
+        triage_ops,
         check,
     )
 }
 
-fn save_findings<E, F>(
+fn save_findings<E, T, F>(
     meta: &AdapterMeta,
     out_dir: &Path,
     episodes: &[Episode<E::Action>],
     triage: bool,
+    triage_ops: &T,
     check: &F,
 ) -> Result<Vec<FindingSummary>, i32>
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
     struct Bucket<A> {
         seed: u64,
         fault_mask: u64,
+        fault_schedule: Vec<FaultChange>,
         outcome: play_probe_core::ReplayOutcome<A>,
         occurrences: usize,
         seeds: BTreeSet<u64>,
@@ -1880,9 +2331,10 @@ where
         if ep.failures.is_empty() {
             continue;
         }
-        let outcome = replay_checked_with_faults::<E, _>(
+        let outcome = replay_checked_with_schedule::<E, _>(
             ep.trace.seed,
             ep.fault_mask,
+            &ep.fault_schedule,
             &ep.trace.actions,
             &mut check_mut,
         );
@@ -1891,9 +2343,11 @@ where
         }
         let sig = outcome.failed_assertions.clone();
         let step = outcome.first_failing_step.unwrap_or(outcome.trace.steps);
+        let eff_mask = ep.effective_fault_mask();
         let rank = (
-            ep.fault_mask != 0,
-            ep.fault_mask.count_ones(),
+            eff_mask != 0,
+            eff_mask.count_ones(),
+            ep.fault_schedule.len(),
             step,
             ep.trace.seed,
             ep.fault_mask,
@@ -1907,6 +2361,12 @@ where
                     Bucket {
                         seed: ep.trace.seed,
                         fault_mask: ep.fault_mask,
+                        fault_schedule: ep
+                            .fault_schedule
+                            .iter()
+                            .copied()
+                            .filter(|c| c.step < outcome.trace.actions.len())
+                            .collect(),
                         outcome,
                         occurrences: 1,
                         seeds,
@@ -1920,9 +2380,14 @@ where
                     .outcome
                     .first_failing_step
                     .unwrap_or(bucket.outcome.trace.steps);
+                let old_eff = bucket
+                    .fault_schedule
+                    .iter()
+                    .fold(bucket.fault_mask, |acc, c| acc | c.fault_mask);
                 let old_rank = (
-                    bucket.fault_mask != 0,
-                    bucket.fault_mask.count_ones(),
+                    old_eff != 0,
+                    old_eff.count_ones(),
+                    bucket.fault_schedule.len(),
                     old_step,
                     bucket.seed,
                     bucket.fault_mask,
@@ -1930,6 +2395,12 @@ where
                 if rank < old_rank {
                     bucket.seed = ep.trace.seed;
                     bucket.fault_mask = ep.fault_mask;
+                    bucket.fault_schedule = ep
+                        .fault_schedule
+                        .iter()
+                        .copied()
+                        .filter(|c| c.step < outcome.trace.actions.len())
+                        .collect();
                     bucket.outcome = outcome;
                 }
             }
@@ -1942,6 +2413,7 @@ where
         let Bucket {
             seed,
             fault_mask,
+            fault_schedule,
             outcome,
             occurrences,
             seeds,
@@ -1963,6 +2435,7 @@ where
             adapter_version: meta.adapter_version.clone(),
             seed,
             fault_mask,
+            fault_schedule: fault_schedule.clone(),
             first_failing_step: outcome.first_failing_step,
             failed_assertions: outcome.failed_assertions.clone(),
             final_hash: outcome.final_hash,
@@ -1977,58 +2450,72 @@ where
         }
 
         let mut minimized_steps = None;
+        let mut minimized_fault_mask = None;
+        let mut simplified_actions = None;
         let mut minimized_trace_file = None;
         let mut blame = None;
         if triage {
+            let mut blame_mask = fault_mask;
+            let mut blame_schedule = fault_schedule.clone();
             let mut blame_actions = outcome.trace.actions.clone();
-            if let Some(shrunk) = minimize_failure(&outcome.trace, 64, |candidate| {
-                let res =
-                    replay_checked_with_faults::<E, _>(seed, fault_mask, candidate, &mut check_mut);
-                (res.illegal_action_at_step.is_none()
-                    && res.failed_assertions == outcome.failed_assertions)
-                    .then_some(res.trace)
-            }) && shrunk.steps < outcome.trace.steps
-            {
-                let min_outcome = replay_checked_with_faults::<E, _>(
-                    seed,
-                    fault_mask,
-                    &shrunk.actions,
-                    &mut check_mut,
-                );
-                let min_path = minimized_path(&trace_path);
-                let min_rel = format!(
-                    "traces/{}",
-                    min_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("finding.minimized.json")
-                );
-                let min_saved = SavedTrace {
-                    schema_version: SCHEMA_VERSION,
-                    game_name: meta.game_name.clone(),
-                    game_version: meta.game_version.clone(),
-                    adapter_version: meta.adapter_version.clone(),
-                    seed,
-                    fault_mask,
-                    first_failing_step: min_outcome.first_failing_step,
-                    failed_assertions: min_outcome.failed_assertions,
-                    final_hash: min_outcome.final_hash,
-                    actions: min_outcome.trace.actions.clone(),
-                };
-                if let Err(err) = write_json(&min_path, &min_saved) {
-                    eprintln!(
-                        "runner error: failed to write {}: {err}",
-                        min_path.display()
-                    );
-                    return Err(exit_code::RUNNER_ERROR);
-                }
-                minimized_steps = Some(min_outcome.trace.steps);
-                minimized_trace_file = Some(min_rel);
-                blame_actions = min_outcome.trace.actions;
-            }
-            if let Some(div) = find_divergence_decision::<E, _>(
+            if let Some(min) = triage_ops.minimize(
                 seed,
                 fault_mask,
+                &fault_schedule,
+                &outcome.trace.actions,
+                64,
+                &mut check_mut,
+            ) {
+                let improved = min.trace.steps < outcome.trace.steps
+                    || min.fault_mask.count_ones() < fault_mask.count_ones()
+                    || min.fault_schedule.len() < fault_schedule.len()
+                    || min.simplified_actions > 0;
+                if improved {
+                    let min_path = minimized_path(&trace_path);
+                    let min_rel = format!(
+                        "traces/{}",
+                        min_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("finding.minimized.json")
+                    );
+                    let min_saved = SavedTrace {
+                        schema_version: SCHEMA_VERSION,
+                        game_name: meta.game_name.clone(),
+                        game_version: meta.game_version.clone(),
+                        adapter_version: meta.adapter_version.clone(),
+                        seed,
+                        fault_mask: min.fault_mask,
+                        fault_schedule: min.fault_schedule.clone(),
+                        first_failing_step: Some(min.first_failing_step),
+                        failed_assertions: min.failed_assertions,
+                        final_hash: min.final_hash,
+                        actions: min.trace.actions.clone(),
+                    };
+                    if let Err(err) = write_json(&min_path, &min_saved) {
+                        eprintln!(
+                            "runner error: failed to write {}: {err}",
+                            min_path.display()
+                        );
+                        return Err(exit_code::RUNNER_ERROR);
+                    }
+                    minimized_steps = Some(min.trace.steps);
+                    if min.fault_mask != fault_mask {
+                        minimized_fault_mask = Some(min.fault_mask);
+                    }
+                    if min.simplified_actions > 0 {
+                        simplified_actions = Some(min.simplified_actions);
+                    }
+                    minimized_trace_file = Some(min_rel);
+                    blame_mask = min.fault_mask;
+                    blame_schedule = min.fault_schedule;
+                    blame_actions = min.trace.actions;
+                }
+            }
+            if let Some(div) = triage_ops.blame(
+                seed,
+                blame_mask,
+                &blame_schedule,
                 &blame_actions,
                 16,
                 &mut check_mut,
@@ -2048,6 +2535,7 @@ where
         findings.push(FindingSummary {
             seed,
             fault_mask,
+            fault_schedule,
             first_failing_step: outcome.first_failing_step.unwrap_or(outcome.trace.steps),
             failed_assertions: outcome.failed_assertions,
             final_hash: outcome.final_hash,
@@ -2055,6 +2543,8 @@ where
             occurrences,
             affected_seeds: seeds.len(),
             minimized_steps,
+            minimized_fault_mask,
+            simplified_actions,
             minimized_trace_file,
             blame,
         });
@@ -2147,6 +2637,7 @@ where
             adapter_version: meta.adapter_version.clone(),
             seed,
             fault_mask,
+            fault_schedule: Vec::new(),
             first_failing_step,
             failed_assertions,
             final_hash,
@@ -2160,6 +2651,7 @@ where
             marker,
             seed,
             fault_mask,
+            fault_schedule: Vec::new(),
             step,
             score,
             final_hash,
@@ -2319,6 +2811,7 @@ fn summarize_episodes<A>(episodes: &[Episode<A>]) -> Vec<EpisodeSummary> {
         .map(|ep| EpisodeSummary {
             seed: ep.trace.seed,
             fault_mask: ep.fault_mask,
+            fault_schedule: ep.fault_schedule.clone(),
             outcome: ep.outcome,
             reason: ep.reason.clone(),
             steps: ep.trace.steps,
@@ -2335,6 +2828,15 @@ fn summarize_episodes<A>(episodes: &[Episode<A>]) -> Vec<EpisodeSummary> {
 /// Compute statistical co-occurrence clues between each observed `always`
 /// failure and all markers, diagnostic events, and fault bits across runs.
 pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureCorrelation> {
+    compute_failure_correlations_with_faults(episodes, &[])
+}
+
+/// Fault-catalog-aware correlation analysis emitting named `fault:<name>` tags
+/// (plus `fault:dynamic` when mid-episode nemesis schedules ran).
+pub fn compute_failure_correlations_with_faults(
+    episodes: &[EpisodeSummary],
+    faults: &[FaultInfo],
+) -> Vec<FailureCorrelation> {
     let total_runs = episodes.len();
     if total_runs == 0 {
         return Vec::new();
@@ -2343,6 +2845,7 @@ pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureC
     let mut failure_names = BTreeSet::new();
     let mut candidate_tags = BTreeSet::new();
     let mut any_faults = false;
+    let mut any_dynamic = false;
     let mut union_fault_bits = 0_u64;
 
     for ep in episodes {
@@ -2355,17 +2858,28 @@ pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureC
         for ev in ep.events.keys() {
             candidate_tags.insert(ev.clone());
         }
-        if ep.fault_mask != 0 {
+        let eff = ep.effective_fault_mask();
+        if eff != 0 || !ep.fault_schedule.is_empty() {
             any_faults = true;
-            union_fault_bits |= ep.fault_mask;
+            union_fault_bits |= eff;
+        }
+        if !ep.fault_schedule.is_empty() {
+            any_dynamic = true;
         }
     }
     if any_faults {
         candidate_tags.insert("fault:any".to_owned());
         candidate_tags.insert("fault:none".to_owned());
-        for bit in 0..64 {
+        if any_dynamic {
+            candidate_tags.insert("fault:dynamic".to_owned());
+        }
+        for bit in 0..64_u8 {
             if (union_fault_bits & (1_u64 << bit)) != 0 {
-                candidate_tags.insert(format!("fault:bit_{bit}"));
+                if let Some(info) = faults.iter().find(|f| f.bit == bit) {
+                    candidate_tags.insert(format!("fault:{}", info.name));
+                } else {
+                    candidate_tags.insert(format!("fault:bit_{bit}"));
+                }
             }
         }
     }
@@ -2378,7 +2892,7 @@ pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureC
         for ep in episodes {
             if ep.failures.iter().any(|f| f == &failure) {
                 failing_runs += 1;
-                if ep.fault_mask == 0 {
+                if ep.effective_fault_mask() == 0 && ep.fault_schedule.is_empty() {
                     fault_free_failures += 1;
                 } else {
                     fault_injected_failures += 1;
@@ -2400,7 +2914,7 @@ pub fn compute_failure_correlations(episodes: &[EpisodeSummary]) -> Vec<FailureC
             let mut tag_only = 0_usize;
             for ep in episodes {
                 let has_f = ep.failures.iter().any(|f| f == &failure);
-                let has_t = episode_has_tag(ep, tag);
+                let has_t = episode_has_tag_with_faults(ep, tag, faults);
                 match (has_f, has_t) {
                     (true, true) => both += 1,
                     (true, false) => failure_only += 1,
@@ -2454,25 +2968,21 @@ fn print_run_result(
     episodes_run: u64,
     timed_out: usize,
     no_actions: usize,
+    faults: &[FaultInfo],
     findings: &[FindingSummary],
     guidance: &[GuidanceSummary],
     correlations: &[FailureCorrelation],
     exploration: Option<&ExplorationSummary>,
 ) -> i32 {
     if let Some(exp) = exploration {
+        let mut extras = Vec::new();
         if exp.lookahead_probes > 0 {
-            println!(
-                "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {} lookahead probes, {}ms)",
-                exp.waves_run,
-                exp.branches_run,
-                exp.cells_discovered,
-                exp.total_steps,
-                exp.replayed_steps,
-                exp.snapshot_restores,
-                exp.lookahead_probes,
-                exp.elapsed_ms
-            );
-        } else {
+            extras.push(format!("{} lookahead probes", exp.lookahead_probes));
+        }
+        if exp.nemesis_injections > 0 {
+            extras.push(format!("{} nemesis faults", exp.nemesis_injections));
+        }
+        if extras.is_empty() {
             println!(
                 "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {}ms)",
                 exp.waves_run,
@@ -2481,6 +2991,18 @@ fn print_run_result(
                 exp.total_steps,
                 exp.replayed_steps,
                 exp.snapshot_restores,
+                exp.elapsed_ms
+            );
+        } else {
+            println!(
+                "EXPLORE: {} waves, {} branches, {} cells ({} new steps, {} replayed, {} snapshot restores, {}, {}ms)",
+                exp.waves_run,
+                exp.branches_run,
+                exp.cells_discovered,
+                exp.total_steps,
+                exp.replayed_steps,
+                exp.snapshot_restores,
+                extras.join(", "),
                 exp.elapsed_ms
             );
         }
@@ -2506,11 +3028,16 @@ fn print_run_result(
     }
     if let Some(first) = findings.first() {
         let trace_path = out_dir.join(&first.trace_file);
+        let eff_faults = first
+            .fault_schedule
+            .iter()
+            .fold(first.fault_mask, |acc, c| acc | c.fault_mask);
+        let fault_label = format_fault_mask(eff_faults, faults);
         eprintln!(
-            "FAIL: {} (seed {}, faults {:#x}, first failing step {}, {} hit(s) across {} seed(s), {} unique bug(s) in {} run(s))",
+            "FAIL: {} (seed {}, faults {}, first failing step {}, {} hit(s) across {} seed(s), {} unique bug(s) in {} run(s))",
             first.failed_assertions.join(", "),
             first.seed,
-            first.fault_mask,
+            fault_label,
             first.first_failing_step,
             first.occurrences,
             first.affected_seeds,
@@ -2520,10 +3047,23 @@ fn print_run_result(
         if let (Some(min_steps), Some(min_rel)) =
             (first.minimized_steps, first.minimized_trace_file.as_deref())
         {
+            let mut details = vec![format!(
+                "{} -> {} steps",
+                first.first_failing_step, min_steps
+            )];
+            if let Some(min_fm) = first.minimized_fault_mask {
+                details.push(format!(
+                    "faults {} -> {}",
+                    format_fault_mask(first.fault_mask, faults),
+                    format_fault_mask(min_fm, faults)
+                ));
+            }
+            if let Some(simp) = first.simplified_actions {
+                details.push(format!("{simp} action(s) simplified"));
+            }
             eprintln!(
-                "Minimized: {} -> {} steps ({})",
-                first.first_failing_step,
-                min_steps,
+                "Minimized: {} ({})",
+                details.join(", "),
                 out_dir.join(min_rel).display()
             );
         }
@@ -2609,18 +3149,21 @@ fn load_saved_trace<A: DeserializeOwned>(
     Ok(saved)
 }
 
-fn execute_replay<E, F>(
+#[allow(clippy::too_many_arguments)]
+fn execute_replay<E, T, F>(
     meta: &AdapterMeta,
     trace_path: &Path,
     minimize: bool,
     max_minimize_attempts: usize,
     blame: bool,
     blame_lookback: usize,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
     if trace_path.is_dir() {
@@ -2640,13 +3183,14 @@ where
         let mut diverged = 0_usize;
         let mut errors = 0_usize;
         for file in &files {
-            match execute_replay_single::<E, F>(
+            match execute_replay_single::<E, T, F>(
                 meta,
                 file,
                 minimize,
                 max_minimize_attempts,
                 blame,
                 blame_lookback,
+                triage_ops,
                 check,
             ) {
                 exit_code::PASS => passed += 1,
@@ -2674,41 +3218,46 @@ where
         };
     }
 
-    execute_replay_single::<E, F>(
+    execute_replay_single::<E, T, F>(
         meta,
         trace_path,
         minimize,
         max_minimize_attempts,
         blame,
         blame_lookback,
+        triage_ops,
         check,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_replay_single<E, F>(
+fn execute_replay_single<E, T, F>(
     meta: &AdapterMeta,
     trace_path: &Path,
     minimize: bool,
     max_minimize_attempts: usize,
     blame: bool,
     blame_lookback: usize,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
     let saved: SavedTrace<E::Action> = match load_saved_trace(meta, trace_path) {
         Ok(saved) => saved,
         Err(code) => return code,
     };
+    let catalog = fault_catalog_info::<E>();
 
     let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
-    let outcome = replay_checked_with_faults::<E, _>(
+    let outcome = replay_checked_with_schedule::<E, _>(
         saved.seed,
         saved.fault_mask,
+        &saved.fault_schedule,
         &saved.actions,
         &mut check_mut,
     );
@@ -2728,42 +3277,40 @@ where
             );
             return exit_code::REPLAY_DIVERGENCE;
         }
+        let fault_label = format_fault_mask(saved.fault_mask, &catalog);
         eprintln!(
-            "REPRODUCED: {} (seed {}, faults {:#x}, step {}, hash {:#018x})",
+            "REPRODUCED: {} (seed {}, faults {}, step {}, hash {:#018x})",
             outcome.failed_assertions.join(", "),
             saved.seed,
-            saved.fault_mask,
+            fault_label,
             outcome.first_failing_step.unwrap_or(outcome.trace.steps),
             outcome.final_hash
         );
+        let mut blame_mask = saved.fault_mask;
+        let mut blame_schedule = saved.fault_schedule.clone();
+        let mut blame_actions = saved.actions.clone();
         if minimize {
             let base = outcome.trace.clone();
-            if let Some(shrunk) = minimize_failure(&base, max_minimize_attempts, |candidate| {
-                let res = replay_checked_with_faults::<E, _>(
-                    saved.seed,
-                    saved.fault_mask,
-                    candidate,
-                    &mut check_mut,
-                );
-                (res.illegal_action_at_step.is_none() && res.failed()).then_some(res.trace)
-            }) {
-                let min_outcome = replay_checked_with_faults::<E, _>(
-                    saved.seed,
-                    saved.fault_mask,
-                    &shrunk.actions,
-                    &mut check_mut,
-                );
+            if let Some(min) = triage_ops.minimize(
+                saved.seed,
+                saved.fault_mask,
+                &saved.fault_schedule,
+                &saved.actions,
+                max_minimize_attempts,
+                &mut check_mut,
+            ) {
                 let min_trace = SavedTrace {
                     schema_version: SCHEMA_VERSION,
                     game_name: meta.game_name.clone(),
                     game_version: meta.game_version.clone(),
                     adapter_version: meta.adapter_version.clone(),
                     seed: saved.seed,
-                    fault_mask: saved.fault_mask,
-                    first_failing_step: min_outcome.first_failing_step,
-                    failed_assertions: min_outcome.failed_assertions,
-                    final_hash: min_outcome.final_hash,
-                    actions: min_outcome.trace.actions,
+                    fault_mask: min.fault_mask,
+                    fault_schedule: min.fault_schedule.clone(),
+                    first_failing_step: Some(min.first_failing_step),
+                    failed_assertions: min.failed_assertions,
+                    final_hash: min.final_hash,
+                    actions: min.trace.actions.clone(),
                 };
                 let min_path = minimized_path(trace_path);
                 if let Err(err) = write_json(&min_path, &min_trace) {
@@ -2773,19 +3320,29 @@ where
                     );
                     return exit_code::RUNNER_ERROR;
                 }
-                eprintln!(
-                    "Minimized: {} -> {} steps ({})",
-                    base.steps,
-                    shrunk.steps,
-                    min_path.display()
-                );
+                let mut details = vec![format!("{} -> {} steps", base.steps, min.trace.steps)];
+                if min.fault_mask != saved.fault_mask {
+                    details.push(format!(
+                        "faults {} -> {}",
+                        format_fault_mask(saved.fault_mask, &catalog),
+                        format_fault_mask(min.fault_mask, &catalog)
+                    ));
+                }
+                if min.simplified_actions > 0 {
+                    details.push(format!("{} action(s) simplified", min.simplified_actions));
+                }
+                eprintln!("Minimized: {} ({})", details.join(", "), min_path.display());
+                blame_mask = min.fault_mask;
+                blame_schedule = min.fault_schedule;
+                blame_actions = min.trace.actions;
             }
         }
         if blame
-            && let Some(div) = find_divergence_decision::<E, _>(
+            && let Some(div) = triage_ops.blame(
                 saved.seed,
-                saved.fault_mask,
-                &saved.actions,
+                blame_mask,
+                &blame_schedule,
+                &blame_actions,
                 blame_lookback,
                 &mut check_mut,
             )
@@ -2807,30 +3364,36 @@ where
     }
 
     println!(
-        "PASS: trace for seed {} (faults {:#x}, {} steps) passed all assertions",
-        saved.seed, saved.fault_mask, outcome.trace.steps
+        "PASS: trace for seed {} (faults {}, {} steps) passed all assertions",
+        saved.seed,
+        format_fault_mask(saved.fault_mask, &catalog),
+        outcome.trace.steps
     );
     exit_code::PASS
 }
 
-fn execute_inspect<E, F>(
+#[allow(clippy::too_many_arguments)]
+fn execute_inspect<E, T, F>(
     meta: &AdapterMeta,
     trace_path: &Path,
     at: Option<usize>,
     try_actions: &[usize],
     blame: bool,
     blame_lookback: usize,
+    triage_ops: &T,
     check: &F,
 ) -> i32
 where
     E: Environment,
     E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
     F: Fn(&E, &mut Assertions),
 {
     let saved: SavedTrace<E::Action> = match load_saved_trace(meta, trace_path) {
         Ok(saved) => saved,
         Err(code) => return code,
     };
+    let catalog = fault_catalog_info::<E>();
 
     let target_step = at.unwrap_or(saved.actions.len());
     if target_step > saved.actions.len() {
@@ -2852,6 +3415,13 @@ where
             eprintln!(
                 "DIVERGENCE: environment became terminal before recorded step {}",
                 idx + 1
+            );
+            return exit_code::REPLAY_DIVERGENCE;
+        }
+        if !apply_fault_changes_at_step(&mut env, &saved.fault_schedule, idx) {
+            eprintln!(
+                "DIVERGENCE: scheduled fault change at step {idx} rejected in seed {}",
+                saved.seed
             );
             return exit_code::REPLAY_DIVERGENCE;
         }
@@ -2894,12 +3464,17 @@ where
     let before_reached: BTreeSet<String> = assertions.first_hits().keys().cloned().collect();
     let before_events: BTreeSet<String> = assertions.events().keys().cloned().collect();
     let before_failures = always_failures(&assertions);
+    let active_faults = saved
+        .fault_schedule
+        .iter()
+        .rfind(|c| c.step < target_step)
+        .map_or(saved.fault_mask, |c| c.fault_mask);
 
     println!(
-        "INSPECT: {} seed={} faults={:#x} step={}/{} terminal={} outcome={:?} score={:.3} hash={:#018x}",
+        "INSPECT: {} seed={} faults={} step={}/{} terminal={} outcome={:?} score={:.3} hash={:#018x}",
         saved.game_name,
         saved.seed,
-        saved.fault_mask,
+        format_fault_mask(active_faults, &catalog),
         target_step,
         saved.actions.len(),
         env.is_terminal(),
@@ -2907,6 +3482,14 @@ where
         before_score,
         before_hash,
     );
+    if !saved.fault_schedule.is_empty() {
+        let sched: Vec<String> = saved
+            .fault_schedule
+            .iter()
+            .map(|c| format!("@{}->{}", c.step, format_fault_mask(c.fault_mask, &catalog)))
+            .collect();
+        println!("  fault_schedule: {}", sched.join(", "));
+    }
     if let Some(cell) = env.coverage_cell() {
         println!("  coverage_cell: {cell:#018x}");
     }
@@ -3030,9 +3613,10 @@ where
 
     if blame {
         let mut check_mut = |e: &E, a: &mut Assertions| check(e, a);
-        if let Some(div) = find_divergence_decision::<E, _>(
+        if let Some(div) = triage_ops.blame(
             saved.seed,
             saved.fault_mask,
+            &saved.fault_schedule,
             &saved.actions,
             blame_lookback,
             &mut check_mut,

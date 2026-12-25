@@ -466,6 +466,185 @@ fn find_divergence_decision_locates_delayed_point_of_no_return() {
     assert!(find_divergence_decision::<DelayedTrapEnv, _>(0, 0, &passing, 8, &mut check).is_none());
 }
 
+#[test]
+fn snapshotted_blame_and_multistage_shrinking_match_unaccelerated_and_strip_faults() {
+    use play_probe_core::{
+        FaultChange, FaultSpec, Snapshot, find_divergence_decision_snapshotted,
+        find_divergence_decision_with_schedule, minimize_failing_trace,
+        minimize_failing_trace_snapshotted, replay_checked_with_schedule,
+    };
+
+    const FAULT_REQUIRED: u64 = 1 << 1;
+    const FAULT_NEMESIS: u64 = 1 << 2;
+
+    #[derive(Clone, Debug)]
+    struct TimedFaultEnv {
+        steps: usize,
+        fault_mask: u64,
+        armed_at: Option<usize>,
+        noise_score: i32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Idle,
+        Noise,
+        Arm,
+    }
+
+    impl Environment for TimedFaultEnv {
+        type Action = Act;
+        fn from_seed(seed: u64) -> Self {
+            Self::from_seed_with_faults(seed, 0)
+        }
+        fn from_seed_with_faults(_seed: u64, fault_mask: u64) -> Self {
+            Self {
+                steps: 0,
+                fault_mask,
+                armed_at: None,
+                noise_score: 0,
+            }
+        }
+        fn fault_catalog() -> Vec<FaultSpec> {
+            vec![
+                FaultSpec::static_fault(0, "decoy_a"),
+                FaultSpec::static_fault(1, "required_tier"),
+                FaultSpec::dynamic_fault(2, "nemesis_lag"),
+                FaultSpec::static_fault(3, "decoy_b"),
+            ]
+        }
+        fn set_fault_mask(&mut self, fault_mask: u64) -> bool {
+            self.fault_mask = fault_mask;
+            true
+        }
+        fn legal_actions(&self, out: &mut Vec<Act>) {
+            out.push(Act::Idle);
+            out.push(Act::Noise);
+            out.push(Act::Arm);
+        }
+        fn step(&mut self, action: &Act) {
+            match *action {
+                Act::Idle => {}
+                Act::Noise => self.noise_score += 1,
+                Act::Arm => {
+                    // Only arms on exact tick 4 when required fault is active.
+                    if self.steps == 4 && (self.fault_mask & FAULT_REQUIRED) != 0 {
+                        self.armed_at = Some(self.steps);
+                    }
+                }
+            }
+            self.steps += 1;
+        }
+        fn is_terminal(&self) -> bool {
+            self.steps >= 16
+        }
+        fn score(&self) -> f64 {
+            f64::from(self.noise_score)
+        }
+        fn state_hash(&self) -> u64 {
+            (self.steps as u64)
+                ^ (self.fault_mask << 8)
+                ^ ((self.noise_score as u64) << 16)
+                ^ (self.armed_at.unwrap_or(99) as u64).wrapping_mul(0x9e37_79b9)
+        }
+    }
+
+    impl Snapshot for TimedFaultEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let mut check = |env: &TimedFaultEnv, a: &mut Assertions| {
+        let armed = env.armed_at.is_some();
+        let nemesis = (env.fault_mask & FAULT_NEMESIS) != 0;
+        // Temporal liveness fails 2 steps after arming if nemesis fault is active at detonation.
+        a.always_within("timed_detonation", armed && nemesis, false, 1);
+    };
+
+    // Noisy actions before step 4 cannot be deleted (arming requires step == 4),
+    // but SHOULD simplify to `Idle` while stripping decoy fault bits 0 and 3.
+    let actions = vec![
+        Act::Noise,
+        Act::Noise,
+        Act::Noise,
+        Act::Noise,
+        Act::Arm,
+        Act::Noise,
+        Act::Noise,
+        Act::Noise,
+    ];
+    let init_mask = 0b1011; // decoy_a | required_tier | decoy_b
+    let schedule = vec![
+        FaultChange {
+            step: 2,
+            fault_mask: 0b1011, // redundant no-op entry
+        },
+        FaultChange {
+            step: 5,
+            fault_mask: init_mask | FAULT_NEMESIS,
+        },
+    ];
+
+    let div_plain = find_divergence_decision_with_schedule::<TimedFaultEnv, _>(
+        7, init_mask, &schedule, &actions, 8, &mut check,
+    )
+    .expect("plain blame must localize");
+    let div_snap = find_divergence_decision_snapshotted::<TimedFaultEnv, _>(
+        7, init_mask, &schedule, &actions, 8, &mut check,
+    )
+    .expect("snapshotted blame must localize");
+    assert_eq!(div_snap, div_plain);
+    assert_eq!(div_snap.critical_step, Some(4));
+    assert_eq!(div_snap.recorded_action, Some(Act::Arm));
+    assert_eq!(div_snap.safe_alternative, Some(Act::Idle));
+
+    let min_plain = minimize_failing_trace::<TimedFaultEnv, _>(
+        7, init_mask, &schedule, &actions, 64, &mut check,
+    )
+    .expect("plain minimizer must reproduce");
+    let min_snap = minimize_failing_trace_snapshotted::<TimedFaultEnv, _>(
+        7, init_mask, &schedule, &actions, 64, &mut check,
+    )
+    .expect("snapshotted minimizer must reproduce");
+
+    assert_eq!(min_snap.fault_mask, min_plain.fault_mask);
+    assert_eq!(min_snap.fault_schedule, min_plain.fault_schedule);
+    assert_eq!(min_snap.trace.actions, min_plain.trace.actions);
+    assert_eq!(min_snap.simplified_actions, min_plain.simplified_actions);
+    assert_eq!(min_snap.final_hash, min_plain.final_hash);
+
+    // Decoy bits (0 and 3) stripped, keeping only FAULT_REQUIRED; redundant step-2 schedule removed.
+    assert_eq!(min_snap.fault_mask, FAULT_REQUIRED);
+    assert_eq!(min_snap.fault_schedule.len(), 1);
+    assert_eq!(
+        min_snap.fault_schedule[0].fault_mask & FAULT_NEMESIS,
+        FAULT_NEMESIS
+    );
+    // All non-essential Noise actions simplified to canonical Idle (`legal[0]`).
+    assert!(min_snap.simplified_actions >= 4);
+    assert_eq!(min_snap.trace.actions[4], Act::Arm);
+    assert!(min_snap.trace.actions[..4].iter().all(|a| *a == Act::Idle));
+    // Minimized trace legally reproduces the exact same assertion failure.
+    let verified = replay_checked_with_schedule::<TimedFaultEnv, _>(
+        7,
+        min_snap.fault_mask,
+        &min_snap.fault_schedule,
+        &min_snap.trace.actions,
+        &mut check,
+    );
+    assert!(verified.illegal_action_at_step.is_none());
+    assert_eq!(
+        verified.failed_assertions,
+        vec!["timed_detonation".to_owned()]
+    );
+    assert_eq!(verified.final_hash, min_snap.final_hash);
+}
+
 #[hegel::test]
 fn temporal_assertions_match_reference_models(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(24));
