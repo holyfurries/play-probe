@@ -18,8 +18,8 @@ pub use play_probe_core::{
     run_campaign_parallel, run_campaign_parallel_with, shrink_trace,
 };
 pub use play_probe_policies::explore::{
-    ArchiveCell, CellKey, CorpusStats, CorpusTrace, ExploreConfig, ExploreError, ExploreReport,
-    GuidanceWitness, MilestoneWitness, StrategyArmStats, StrategyKind, explore,
+    ArchiveCell, CellKey, CorpusStats, CorpusTrace, DiscoveredMacro, ExploreConfig, ExploreError,
+    ExploreReport, GuidanceWitness, MilestoneWitness, StrategyArmStats, StrategyKind, explore,
     explore_snapshotted, explore_snapshotted_with, explore_snapshotted_with_corpus, explore_with,
     explore_with_corpus, verify_reset_equivalence, verify_snapshot_roundtrip,
 };

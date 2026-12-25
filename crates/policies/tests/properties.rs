@@ -1652,3 +1652,184 @@ fn multi_step_lookahead_and_cost_weighted_sticky_stop_attacking_once_cost_spikes
         "should still sample Attack while enemy is alive"
     );
 }
+
+#[test]
+fn macro_harvesting_and_nst_discover_multi_step_combo_deterministically() {
+    use play_probe_core::{Assertions, Outcome, Snapshot};
+    use play_probe_policies::explore::{ExploreConfig, explore, explore_snapshotted};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Verb {
+        Idle,
+        Setup,
+        Strike,
+        Finisher,
+        NoiseA,
+        NoiseB,
+    }
+
+    /// 4-stage lock where each stage advances only on the exact 3-verb combo
+    /// `[Setup, Strike, Finisher]`. Constant repeats cannot complete a stage,
+    /// so macro harvesting, NST, and macro-aware lookahead must compose and
+    /// reuse the discovered combo across stages.
+    #[derive(Clone, Debug)]
+    struct ComboLockEnv {
+        stage: u8,
+        progress: u8,
+        steps: usize,
+    }
+
+    impl Environment for ComboLockEnv {
+        type Action = Verb;
+
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                stage: 0,
+                progress: 0,
+                steps: 0,
+            }
+        }
+
+        fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+            if self.is_terminal() {
+                return;
+            }
+            out.extend_from_slice(&[
+                Verb::Idle,
+                Verb::Setup,
+                Verb::Strike,
+                Verb::Finisher,
+                Verb::NoiseA,
+                Verb::NoiseB,
+            ]);
+        }
+
+        fn step(&mut self, action: &Self::Action) {
+            self.steps += 1;
+            match (self.progress, action) {
+                (0, Verb::Setup) => self.progress = 1,
+                (1, Verb::Strike) => self.progress = 2,
+                (2, Verb::Finisher) => {
+                    self.stage += 1;
+                    self.progress = 0;
+                }
+                (_, Verb::Setup) => self.progress = 1,
+                _ => self.progress = 0,
+            }
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.stage >= 4
+        }
+
+        fn outcome(&self) -> Outcome {
+            if self.stage >= 4 {
+                Outcome::Win
+            } else {
+                Outcome::Interrupted
+            }
+        }
+
+        fn score(&self) -> f64 {
+            f64::from(self.stage) * 100.0
+        }
+
+        fn coverage_cell(&self) -> Option<u64> {
+            // Expose only stage (not internal combo progress) so search must
+            // bridge the 3-step combo across stage transitions.
+            Some(u64::from(self.stage))
+        }
+
+        fn state_hash(&self) -> u64 {
+            ((self.steps as u64) << 16) | (u64::from(self.stage) << 8) | u64::from(self.progress)
+        }
+    }
+
+    impl Snapshot for ComboLockEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let mut cfg = ExploreConfig {
+        seed_start: 0,
+        seed_count: 2,
+        max_steps_per_episode: 36,
+        branches: 96,
+        branch_steps: 18,
+        wave_size: 16,
+        max_cells: 32,
+        checkpoint_interval: 3,
+        max_hold_steps: 4,
+        swarm: false,
+        fault_bits: 0,
+        lookahead_samples: 4,
+        lookahead_horizon: 3,
+        lookahead_percent: 30,
+        workers: 1,
+        ..ExploreConfig::default()
+    };
+    let check = |env: &ComboLockEnv, a: &mut Assertions| {
+        a.maximize("stage", f64::from(env.stage));
+        a.sometimes("stage_1", env.stage >= 1);
+        a.sometimes("stage_4", env.stage >= 4);
+    };
+
+    let prefix = explore::<ComboLockEnv, _>(&cfg, check).unwrap();
+    let snap_serial = explore_snapshotted::<ComboLockEnv, _>(&cfg, check).unwrap();
+    cfg.workers = 4;
+    let snap_parallel = explore_snapshotted::<ComboLockEnv, _>(&cfg, check).unwrap();
+
+    // Strict prefix == serial == parallel determinism with macro library + NST active.
+    assert_eq!(prefix.macros_discovered, snap_serial.macros_discovered);
+    assert_eq!(
+        snap_serial.macros_discovered,
+        snap_parallel.macros_discovered
+    );
+    assert_eq!(prefix.macro_invocations, snap_parallel.macro_invocations);
+    assert_eq!(prefix.lookahead_probes, snap_parallel.lookahead_probes);
+    assert_eq!(prefix.cells.len(), snap_parallel.cells.len());
+    for (a, b) in prefix.cells.iter().zip(&snap_parallel.cells) {
+        assert_eq!(
+            (a.cell_id, a.state_hash, a.step),
+            (b.cell_id, b.state_hash, b.step)
+        );
+    }
+
+    assert!(
+        snap_parallel.milestone_witnesses.contains_key("stage_4"),
+        "expected macro harvesting + NST to solve 4-stage combo lock"
+    );
+    assert!(
+        snap_parallel.macros_discovered > 0 && snap_parallel.macro_invocations > 0,
+        "expected discovered macros to be harvested and invoked"
+    );
+    assert!(
+        snap_parallel
+            .discovered_macros
+            .iter()
+            .any(|m| m
+                .actions
+                .ends_with(&[Verb::Setup, Verb::Strike, Verb::Finisher])),
+        "expected `[Setup, Strike, Finisher]` combo in discovered_macros, got {:?}",
+        snap_parallel.discovered_macros
+    );
+    assert!(
+        snap_parallel
+            .strategy_stats
+            .iter()
+            .any(|s| s.name == "macro-splice" && s.pulls > 0),
+        "expected macro-splice arm to be scheduled"
+    );
+    assert!(
+        snap_parallel
+            .strategy_stats
+            .iter()
+            .any(|s| s.name == "nst" && s.pulls > 0),
+        "expected nst arm to be scheduled"
+    );
+}

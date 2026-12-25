@@ -1,5 +1,6 @@
 pub mod evolution;
 pub mod explore;
+pub mod macros;
 pub mod search;
 
 use play_probe_core::{Environment, Policy, SeedRng};

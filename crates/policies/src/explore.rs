@@ -19,6 +19,8 @@ use play_probe_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::macros::DiscoveredMacro;
+use crate::macros::{MacroLibrary, NgramTable, action_fingerprint, extract_breakthrough_segment};
 use crate::{StickyRandomPolicy, action_parsimony_weight};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,6 +342,13 @@ pub enum StrategyKind {
     Lookahead {
         horizon: usize,
     },
+    MacroSplice {
+        swarm: bool,
+    },
+    Ngram {
+        order: usize,
+        swarm: bool,
+    },
 }
 
 /// Cumulative discovery yield for one exploration strategy arm.
@@ -374,6 +383,12 @@ pub struct ExploreReport<A> {
     pub corpus: CorpusStats,
     #[serde(default)]
     pub strategy_stats: Vec<StrategyArmStats>,
+    #[serde(default)]
+    pub macros_discovered: usize,
+    #[serde(default)]
+    pub macro_invocations: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_macros: Vec<DiscoveredMacro<A>>,
     pub assertions: Assertions,
     pub episodes: Vec<Episode<A>>,
     pub cells: Vec<ArchiveCell<A>>,
@@ -454,13 +469,11 @@ struct BranchTask<A, S> {
     prefix_guidance: BTreeMap<String, GuidanceStats>,
     prefix_temporal: BTreeMap<String, TemporalState>,
     prefix_snapshot: Option<S>,
-    hold_steps_max: usize,
-    parsimonious: bool,
+    strategy_kind: StrategyKind,
     swarm_mask: u64,
-    use_lookahead: bool,
-    lookahead_horizon: usize,
     target_guidance: Option<String>,
     strategy_idx: usize,
+    allow_macro_lookahead: bool,
 }
 
 struct CandidateCell<A, S> {
@@ -484,6 +497,10 @@ struct CandidateCell<A, S> {
 struct BranchResult<A, S> {
     parent_key: Option<CellKey>,
     strategy_idx: usize,
+    prefix_len: usize,
+    prefix_tail_fps: [Option<u64>; 2],
+    suffix_cells: Vec<Option<u64>>,
+    used_macros: Vec<u64>,
     episode: Episode<A>,
     assertions: Assertions,
     candidates: Vec<CandidateCell<A, S>>,
@@ -748,7 +765,7 @@ fn run_explore_loop<E, P, R, S, PF, F>(
     config: &ExploreConfig,
     corpus: &[CorpusTrace<E::Action>],
     reuse_via_reset: bool,
-    include_parsimonious_arms: bool,
+    include_default_arms: bool,
     rewind: &R,
     start: &S,
     policy_factory: &PF,
@@ -766,7 +783,9 @@ where
     config.assert_valid();
 
     let started_at = Instant::now();
-    let mut bandit = StrategyBandit::from_config(config, include_parsimonious_arms);
+    let mut bandit = StrategyBandit::from_config(config, include_default_arms);
+    let mut macro_library = MacroLibrary::<E::Action>::default();
+    let mut ngram_table = NgramTable::default();
     let mut archive: BTreeMap<CellKey, ArchiveCell<E::Action>> = BTreeMap::new();
     let mut snapshots: BTreeMap<CellKey, R::Snap> = BTreeMap::new();
     let mut milestone_witnesses: BTreeMap<String, MilestoneWitness<E::Action>> = BTreeMap::new();
@@ -837,21 +856,18 @@ where
             let use_lookahead = config.lookahead_samples > 0
                 && (((branch_index + 1) * pct) / 100 > (branch_index * pct) / 100);
             let is_fresh_slot = branch_index.is_multiple_of(4);
-            let (strategy_idx, strategy_kind) = bandit.select(use_lookahead, !is_fresh_slot);
-            let (hold_steps_max, swarm_enabled, parsimonious, lookahead_horizon) =
-                match strategy_kind {
-                    StrategyKind::Sticky {
-                        hold_steps_max,
-                        swarm,
-                        parsimonious,
-                    } => (
-                        hold_steps_max,
-                        swarm,
-                        parsimonious,
-                        config.lookahead_horizon,
-                    ),
-                    StrategyKind::Lookahead { horizon } => (1, false, false, horizon),
-                };
+            let (strategy_idx, strategy_kind) = bandit.select(
+                use_lookahead,
+                !is_fresh_slot,
+                !macro_library.is_empty(),
+                !ngram_table.is_empty(),
+            );
+            let swarm_enabled = match strategy_kind {
+                StrategyKind::Sticky { swarm, .. }
+                | StrategyKind::MacroSplice { swarm }
+                | StrategyKind::Ngram { swarm, .. } => swarm,
+                StrategyKind::Lookahead { .. } => false,
+            };
             let target_guidance = if use_lookahead {
                 let slot_idx = lookahead_counter;
                 lookahead_counter += 1;
@@ -933,13 +949,11 @@ where
                         prefix_guidance: cell.guidance.clone(),
                         prefix_temporal: cell.temporal.clone(),
                         prefix_snapshot: snapshots.get(&key).cloned(),
-                        hold_steps_max,
-                        parsimonious,
+                        strategy_kind,
                         swarm_mask,
-                        use_lookahead,
-                        lookahead_horizon,
                         target_guidance,
                         strategy_idx,
+                        allow_macro_lookahead: include_default_arms,
                     }
                 }
                 None => {
@@ -963,13 +977,11 @@ where
                         prefix_guidance: BTreeMap::new(),
                         prefix_temporal: BTreeMap::new(),
                         prefix_snapshot: None,
-                        hold_steps_max,
-                        parsimonious,
+                        strategy_kind,
                         swarm_mask,
-                        use_lookahead,
-                        lookahead_horizon,
                         target_guidance,
                         strategy_idx,
+                        allow_macro_lookahead: include_default_arms,
                     }
                 }
             };
@@ -980,6 +992,8 @@ where
             tasks,
             config,
             reuse_via_reset,
+            &macro_library,
+            &ngram_table,
             rewind,
             start,
             policy_factory,
@@ -1001,8 +1015,11 @@ where
             score_max = score_max.max(score);
             score_sum += score;
 
+            let mut breakthrough_steps: Vec<(usize, f64)> = Vec::new();
+
             let branch_failed = !result.episode.failures.is_empty();
             if branch_failed {
+                breakthrough_steps.push((result.episode.trace.actions.len(), 1.0));
                 failing_traces.push(result.episode.trace.clone());
                 if let Some(parent_key) = result.parent_key
                     && let Some(parent) = archive.get_mut(&parent_key)
@@ -1013,21 +1030,36 @@ where
 
             let mut new_milestones = 0_u64;
             for witness in result.witnesses {
+                let w_step = witness.step;
                 if merge_witness(&mut milestone_witnesses, witness) {
                     new_milestones += 1;
+                    breakthrough_steps.push((w_step, 1.0));
                 }
             }
             let mut new_guidance = 0_u64;
             for gw in result.guidance_witnesses {
+                let gw_step = gw.step;
+                let is_progress_signal = !matches!(
+                    merged_assertions.properties().get(&gw.name).map(|p| p.kind),
+                    Some(PropertyKind::Always)
+                );
                 if merge_guidance_witness(&mut guidance_witnesses, gw) {
                     new_guidance += 1;
+                    if is_progress_signal {
+                        breakthrough_steps.push((gw_step, 0.8));
+                    }
                 }
             }
 
             let mut new_cells = 0_u64;
             for cand in result.candidates {
+                let was_new_cell = !archive.contains_key(&cand.key);
+                let cand_step = cand.step;
                 if merge_candidate(&mut archive, &mut snapshots, cand) {
                     new_cells += 1;
+                    if was_new_cell {
+                        breakthrough_steps.push((cand_step, 0.7));
+                    }
                 }
             }
             if new_cells > 0
@@ -1036,7 +1068,7 @@ where
             {
                 parent.discoveries += 1;
             }
-            bandit.record(
+            let branch_reward = bandit.record(
                 result.strategy_idx,
                 new_cells,
                 new_milestones,
@@ -1044,10 +1076,37 @@ where
                 branch_failed,
             );
 
+            for fp in &result.used_macros {
+                macro_library.record_use(*fp, branch_reward);
+            }
+            if include_default_arms {
+                for &(bt_step, credit) in &breakthrough_steps {
+                    if let Some((slice, source_cell)) = extract_breakthrough_segment(
+                        &result.episode.trace.actions,
+                        result.prefix_len,
+                        &result.suffix_cells,
+                        bt_step,
+                    ) {
+                        macro_library.record_breakthrough(slice, source_cell, credit);
+                    }
+                }
+                let suffix_actions = &result.episode.trace.actions[result.prefix_len..];
+                ngram_table.record_branch(
+                    result.prefix_tail_fps,
+                    suffix_actions,
+                    &result.suffix_cells,
+                    result.prefix_len,
+                    &breakthrough_steps,
+                    branch_reward,
+                );
+            }
+
             episodes.push(result.episode);
         }
 
         prune_archive(&mut archive, &mut snapshots, config.max_cells);
+        macro_library.prune();
+        ngram_table.prune();
         completed_branches += wave_count;
         waves_run += 1;
     }
@@ -1079,6 +1138,9 @@ where
         elapsed_ms: started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         corpus: corpus_stats,
         strategy_stats: bandit.into_stats(),
+        macros_discovered: macro_library.len(),
+        macro_invocations: macro_library.total_uses(),
+        discovered_macros: macro_library.top_macros(16),
         assertions: merged_assertions,
         episodes,
         cells,
@@ -1333,6 +1395,8 @@ fn execute_wave<E, P, R, S, PF, F>(
     mut tasks: Vec<BranchTask<E::Action, R::Snap>>,
     config: &ExploreConfig,
     reuse_via_reset: bool,
+    macro_library: &MacroLibrary<E::Action>,
+    ngram_table: &NgramTable,
     rewind: &R,
     start: &S,
     policy_factory: &PF,
@@ -1358,6 +1422,8 @@ where
                     &mut cached_env,
                     config,
                     reuse_via_reset,
+                    macro_library,
+                    ngram_table,
                     rewind,
                     start,
                     policy_factory,
@@ -1379,6 +1445,7 @@ where
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
+                let worker_macros = macro_library.clone();
                 scope.spawn(move || {
                     let mut cached_env: Option<(u64, u64, E)> = None;
                     chunk
@@ -1389,6 +1456,8 @@ where
                                 &mut cached_env,
                                 config,
                                 reuse_via_reset,
+                                &worker_macros,
+                                ngram_table,
                                 rewind,
                                 start,
                                 policy_factory,
@@ -1412,12 +1481,27 @@ where
     Ok(out)
 }
 
+enum HeldPlan<A> {
+    Repeat {
+        action: A,
+        remaining: usize,
+        committed_cost: u32,
+        committed_cell: Option<u64>,
+    },
+    Macro {
+        actions: Vec<A>,
+        next_idx: usize,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_branch<E, P, R, S, PF, F>(
     task: &BranchTask<E::Action, R::Snap>,
     cached_env: &mut Option<(u64, u64, E)>,
     config: &ExploreConfig,
     reuse_via_reset: bool,
+    macro_library: &MacroLibrary<E::Action>,
+    ngram_table: &NgramTable,
     rewind: &R,
     start: &S,
     policy_factory: &PF,
@@ -1555,13 +1639,30 @@ where
         }
     }
 
+    let prefix_len = actions.len();
+    let prefix_tail_fps = [
+        (prefix_len >= 2).then(|| action_fingerprint(&actions[prefix_len - 2])),
+        (prefix_len >= 1).then(|| action_fingerprint(&actions[prefix_len - 1])),
+    ];
+    let mut prev2 = prefix_tail_fps[0];
+    let mut prev1 = prefix_tail_fps[1];
+
     let mut branch_rng = SeedRng::new(
         task.seed
             ^ task.fault_mask.wrapping_mul(0xd134_2543_de82_ef95)
             ^ (task.branch_index as u64).wrapping_mul(0xa076_1d64_78bd_642f)
             ^ 0xe703_7ed1_a0b4_28db,
     );
-    let mut policy = policy_factory(task.hold_steps_max, task.parsimonious);
+    let (policy_hold, policy_parsimonious) = match task.strategy_kind {
+        StrategyKind::Sticky {
+            hold_steps_max,
+            parsimonious,
+            ..
+        } => (hold_steps_max, parsimonious),
+        StrategyKind::MacroSplice { .. } => (config.max_hold_steps.min(2), false),
+        StrategyKind::Lookahead { .. } | StrategyKind::Ngram { .. } => (1, false),
+    };
+    let mut policy = policy_factory(policy_hold, policy_parsimonious);
     policy.on_episode_start(task.seed);
 
     let mut fault_schedule = task.prefix_fault_schedule.clone();
@@ -1577,7 +1678,9 @@ where
     let mut new_steps = 0_u64;
     let mut lookahead_probes = 0_u64;
     let mut last_archived_step = None;
-    let mut held_lookahead: Option<(E::Action, usize, u32, Option<u64>)> = None;
+    let mut held_plan: Option<HeldPlan<E::Action>> = None;
+    let mut suffix_cells = Vec::with_capacity(suffix_budget);
+    let mut used_macros: Vec<u64> = Vec::new();
 
     for step_offset in 0..suffix_budget {
         if env.is_terminal() {
@@ -1595,7 +1698,7 @@ where
                 fault_mask: target_mask,
             });
             nemesis_injections += 1;
-            held_lookahead = None;
+            held_plan = None;
         }
         legal.clear();
         env.legal_actions(&mut legal);
@@ -1619,58 +1722,145 @@ where
             }
         };
 
-        let chosen = if task.use_lookahead && config.lookahead_samples > 0 {
-            if let Some((act, rem, committed_cost, committed_cell)) = held_lookahead.take()
-                && rem > 0
-                && menu.contains(&act)
-                && env.action_cost(&act) <= committed_cost
-                && env.coverage_cell() == committed_cell
-            {
-                if rem > 1 {
-                    held_lookahead = Some((act.clone(), rem - 1, committed_cost, committed_cell));
-                }
-                act
-            } else {
-                let rollout_steps = task
-                    .lookahead_horizon
-                    .min(suffix_budget.saturating_sub(step_offset))
-                    .max(1);
-                let (selected, probes, extra_replays) = choose_lookahead_action(
-                    &mut env,
-                    menu,
-                    &actions,
-                    &assertions,
-                    task.target_guidance.as_deref(),
-                    config.lookahead_samples,
-                    rollout_steps,
-                    task.seed,
-                    task.fault_mask,
-                    &fault_schedule,
-                    reuse_via_reset,
-                    rewind,
-                    start,
-                    check,
-                    &mut branch_rng,
-                );
-                lookahead_probes += probes;
-                replayed_steps += extra_replays;
-                if rollout_steps > 1 {
-                    let committed_cost = env.action_cost(&selected);
-                    let committed_cell = env.coverage_cell();
-                    held_lookahead = Some((
-                        selected.clone(),
-                        rollout_steps - 1,
+        let pre_cell = env.coverage_cell();
+        let chosen = match task.strategy_kind {
+            StrategyKind::Lookahead { horizon } if config.lookahead_samples > 0 => {
+                match held_plan.take() {
+                    Some(HeldPlan::Repeat {
+                        action,
+                        remaining,
                         committed_cost,
                         committed_cell,
-                    ));
+                    }) if remaining > 0
+                        && menu.contains(&action)
+                        && env.action_cost(&action) <= committed_cost
+                        && pre_cell == committed_cell =>
+                    {
+                        if remaining > 1 {
+                            held_plan = Some(HeldPlan::Repeat {
+                                action: action.clone(),
+                                remaining: remaining - 1,
+                                committed_cost,
+                                committed_cell,
+                            });
+                        }
+                        action
+                    }
+                    Some(HeldPlan::Macro {
+                        actions: macro_actions,
+                        next_idx,
+                    }) if next_idx < macro_actions.len()
+                        && menu.contains(&macro_actions[next_idx]) =>
+                    {
+                        let next_act = macro_actions[next_idx].clone();
+                        if next_idx + 1 < macro_actions.len() {
+                            held_plan = Some(HeldPlan::Macro {
+                                actions: macro_actions,
+                                next_idx: next_idx + 1,
+                            });
+                        }
+                        next_act
+                    }
+                    _ => {
+                        let rollout_steps = horizon
+                            .min(suffix_budget.saturating_sub(step_offset))
+                            .max(1);
+                        let (selected, next_plan, winning_macro_fp, probes, extra_replays) =
+                            choose_lookahead_plan(
+                                &mut env,
+                                menu,
+                                &actions,
+                                &assertions,
+                                task.target_guidance.as_deref(),
+                                config.lookahead_samples,
+                                rollout_steps,
+                                task.allow_macro_lookahead.then_some(macro_library),
+                                pre_cell,
+                                task.seed,
+                                task.fault_mask,
+                                &fault_schedule,
+                                reuse_via_reset,
+                                rewind,
+                                start,
+                                check,
+                                &mut branch_rng,
+                            );
+                        lookahead_probes += probes;
+                        replayed_steps += extra_replays;
+                        if let Some(fp) = winning_macro_fp
+                            && !used_macros.contains(&fp)
+                        {
+                            used_macros.push(fp);
+                        }
+                        held_plan = next_plan;
+                        selected
+                    }
                 }
-                selected
             }
-        } else {
-            let idx = policy.select_action(&env, menu, &mut branch_rng);
-            debug_assert!(idx < menu.len(), "policy returned out-of-bounds action");
-            menu[idx].clone()
+            StrategyKind::MacroSplice { .. } => match held_plan.take() {
+                Some(HeldPlan::Macro {
+                    actions: macro_actions,
+                    next_idx,
+                }) if next_idx < macro_actions.len() && menu.contains(&macro_actions[next_idx]) => {
+                    let next_act = macro_actions[next_idx].clone();
+                    if next_idx + 1 < macro_actions.len() {
+                        held_plan = Some(HeldPlan::Macro {
+                            actions: macro_actions,
+                            next_idx: next_idx + 1,
+                        });
+                    }
+                    next_act
+                }
+                _ => {
+                    if branch_rng.next_usize(100) < 50
+                        && let Some((fp, seq)) =
+                            macro_library.select_macro(menu, pre_cell, &mut branch_rng)
+                    {
+                        if !used_macros.contains(&fp) {
+                            used_macros.push(fp);
+                        }
+                        let first = seq[0].clone();
+                        if seq.len() > 1 {
+                            held_plan = Some(HeldPlan::Macro {
+                                actions: seq.to_vec(),
+                                next_idx: 1,
+                            });
+                        }
+                        first
+                    } else if !ngram_table.is_empty() {
+                        let idx = ngram_table.select_action(
+                            menu,
+                            prev2,
+                            prev1,
+                            pre_cell,
+                            3,
+                            &mut branch_rng,
+                        );
+                        debug_assert!(idx < menu.len(), "ngram returned out-of-bounds action");
+                        menu[idx].clone()
+                    } else {
+                        let idx = policy.select_action(&env, menu, &mut branch_rng);
+                        debug_assert!(idx < menu.len(), "policy returned out-of-bounds action");
+                        menu[idx].clone()
+                    }
+                }
+            },
+            StrategyKind::Ngram { order, .. } => {
+                let idx =
+                    ngram_table.select_action(menu, prev2, prev1, pre_cell, order, &mut branch_rng);
+                debug_assert!(idx < menu.len(), "ngram returned out-of-bounds action");
+                menu[idx].clone()
+            }
+            StrategyKind::Sticky { .. } | StrategyKind::Lookahead { .. } => {
+                let idx = policy.select_action(&env, menu, &mut branch_rng);
+                debug_assert!(idx < menu.len(), "policy returned out-of-bounds action");
+                menu[idx].clone()
+            }
         };
+
+        suffix_cells.push(pre_cell);
+        prev2 = prev1;
+        prev1 = Some(action_fingerprint(&chosen));
 
         total_action_cost = total_action_cost.saturating_add(u64::from(env.action_cost(&chosen)));
         env.step(&chosen);
@@ -1710,7 +1900,7 @@ where
         );
 
         if milestone_hit_now || has_always_failure(&assertions) {
-            held_lookahead = None;
+            held_plan = None;
         }
 
         if !env.is_terminal()
@@ -1770,6 +1960,10 @@ where
     Ok(BranchResult {
         parent_key: task.parent_key,
         strategy_idx: task.strategy_idx,
+        prefix_len,
+        prefix_tail_fps,
+        suffix_cells,
+        used_macros,
         episode,
         assertions,
         candidates,
@@ -1813,8 +2007,13 @@ impl ProbeRank {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn choose_lookahead_action<E, R, S, F>(
+enum LookaheadCandidate<A> {
+    Repeat { action: A, steps: usize },
+    Macro { fingerprint: u64, actions: Vec<A> },
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn choose_lookahead_plan<E, R, S, F>(
     env: &mut E,
     menu: &[E::Action],
     committed_actions: &[E::Action],
@@ -1822,6 +2021,8 @@ fn choose_lookahead_action<E, R, S, F>(
     target_guidance: Option<&str>,
     lookahead_samples: usize,
     rollout_steps: usize,
+    macro_library: Option<&MacroLibrary<E::Action>>,
+    current_cell: Option<u64>,
     seed: u64,
     fault_mask: u64,
     fault_schedule: &[FaultChange],
@@ -1830,7 +2031,13 @@ fn choose_lookahead_action<E, R, S, F>(
     start: &S,
     check: &F,
     rng: &mut SeedRng,
-) -> (E::Action, u64, u64)
+) -> (
+    E::Action,
+    Option<HeldPlan<E::Action>>,
+    Option<u64>,
+    u64,
+    u64,
+)
 where
     E: Environment,
     E::Action: PartialEq,
@@ -1840,11 +2047,23 @@ where
 {
     debug_assert!(!menu.is_empty());
     if menu.len() == 1 {
-        return (menu[0].clone(), 0, 0);
+        return (menu[0].clone(), None, None, 0, 0);
     }
 
+    let macro_candidates: Vec<(u64, Vec<E::Action>)> =
+        if rollout_steps >= 3 && lookahead_samples >= 4 {
+            macro_library.map_or_else(Vec::new, |lib| {
+                lib.lookahead_candidates(menu, current_cell, 1, rng)
+            })
+        } else {
+            Vec::new()
+        };
+
     let mut indices: Vec<usize> = (0..menu.len()).collect();
-    let sample_count = lookahead_samples.min(indices.len()).max(1);
+    let single_budget = lookahead_samples
+        .saturating_sub(macro_candidates.len())
+        .max(1)
+        .min(indices.len());
     let first_cost = env.action_cost(&menu[0]);
     let has_cost_gradient = menu.iter().any(|a| env.action_cost(a) != first_cost);
     let shuffle_start = if has_cost_gradient {
@@ -1857,7 +2076,7 @@ where
             indices.swap(0, min_pos);
         }
         let min_cost = env.action_cost(&menu[indices[0]]);
-        if sample_count >= 2 && indices.len() > 2 {
+        if single_budget >= 2 && indices.len() > 2 {
             let next_min_cost = indices[1..]
                 .iter()
                 .map(|&idx| env.action_cost(&menu[idx]))
@@ -1888,7 +2107,7 @@ where
     } else {
         0
     };
-    for i in shuffle_start..sample_count {
+    for i in shuffle_start..single_budget {
         let j = if has_cost_gradient {
             let total_weight: u64 = indices[i..]
                 .iter()
@@ -1910,28 +2129,58 @@ where
         };
         indices.swap(i, j);
     }
-    if sample_count <= 1 {
-        return (menu[indices[0]].clone(), 0, 0);
+
+    let mut plans = Vec::with_capacity(single_budget + macro_candidates.len());
+    for &idx in &indices[..single_budget] {
+        plans.push(LookaheadCandidate::Repeat {
+            action: menu[idx].clone(),
+            steps: rollout_steps,
+        });
+    }
+    for (fingerprint, mut macro_actions) in macro_candidates {
+        macro_actions.truncate(rollout_steps);
+        if macro_actions.len() >= 2 {
+            plans.push(LookaheadCandidate::Macro {
+                fingerprint,
+                actions: macro_actions,
+            });
+        }
+    }
+    if plans.len() <= 1 {
+        let first = match plans.into_iter().next() {
+            Some(LookaheadCandidate::Repeat { action, .. }) => action,
+            Some(LookaheadCandidate::Macro { actions, .. }) => actions[0].clone(),
+            None => menu[indices[0]].clone(),
+        };
+        return (first, None, None, 0, 0);
     }
 
     let checkpoint = rewind.capture(env);
     let base_score = env.score();
     let base_guidance = target_guidance.and_then(|name| assertions.guidance().get(name));
-    let mut best_action_idx = indices[0];
+    let mut best_plan_idx = 0_usize;
     let mut best_rank: Option<ProbeRank> = None;
     let mut probes = 0_u64;
     let mut extra_replays = 0_u64;
     let mut probe_legal = Vec::new();
 
-    for &cand_idx in &indices[..sample_count] {
-        let action = &menu[cand_idx];
+    for (plan_idx, plan) in plans.iter().enumerate() {
         let mut rollout_action_cost = 0_u64;
         let mut probe_assertions = Assertions::default();
         probe_assertions.restore_temporal(assertions.temporal());
         let mut steps_taken = 0_usize;
         let mut hit_always_failure = false;
 
-        for h in 0..rollout_steps {
+        let max_h = match plan {
+            LookaheadCandidate::Repeat { steps, .. } => *steps,
+            LookaheadCandidate::Macro { actions, .. } => actions.len(),
+        };
+
+        for h in 0..max_h {
+            let action = match plan {
+                LookaheadCandidate::Repeat { action, .. } => action,
+                LookaheadCandidate::Macro { actions, .. } => &actions[h],
+            };
             if h > 0 {
                 if env.is_terminal() {
                     break;
@@ -2000,7 +2249,7 @@ where
         };
         if best_rank.is_none_or(|cur| rank.cmp_total(&cur) == std::cmp::Ordering::Greater) {
             best_rank = Some(rank);
-            best_action_idx = cand_idx;
+            best_plan_idx = plan_idx;
         }
 
         if let Some(ref snap) = checkpoint {
@@ -2020,7 +2269,34 @@ where
         }
     }
 
-    (menu[best_action_idx].clone(), probes, extra_replays)
+    match plans.swap_remove(best_plan_idx) {
+        LookaheadCandidate::Repeat { action, steps } => {
+            let next_plan = if steps > 1 {
+                let committed_cost = env.action_cost(&action);
+                let committed_cell = env.coverage_cell();
+                Some(HeldPlan::Repeat {
+                    action: action.clone(),
+                    remaining: steps - 1,
+                    committed_cost,
+                    committed_cell,
+                })
+            } else {
+                None
+            };
+            (action, next_plan, None, probes, extra_replays)
+        }
+        LookaheadCandidate::Macro {
+            fingerprint,
+            actions,
+        } => {
+            let first = actions[0].clone();
+            let next_plan = (actions.len() > 1).then_some(HeldPlan::Macro {
+                actions,
+                next_idx: 1,
+            });
+            (first, next_plan, Some(fingerprint), probes, extra_replays)
+        }
+    }
 }
 
 fn sample_dynamic_fault_mask(dynamic_bits: u64, plan_seed: u64) -> u64 {
@@ -2089,7 +2365,7 @@ struct StrategyBandit {
 }
 
 impl StrategyBandit {
-    fn from_config(config: &ExploreConfig, include_parsimonious: bool) -> Self {
+    fn from_config(config: &ExploreConfig, include_default_arms: bool) -> Self {
         let mut arms = Vec::new();
         for hold in build_hold_portfolio(config.max_hold_steps) {
             arms.push(StrategyArmStats {
@@ -2123,7 +2399,7 @@ impl StrategyBandit {
                 });
             }
         }
-        if include_parsimonious {
+        if include_default_arms {
             let mut calm_holds = vec![1_usize, config.max_hold_steps];
             calm_holds.sort_unstable();
             calm_holds.dedup();
@@ -2143,6 +2419,29 @@ impl StrategyBandit {
                     reward_sum: 0.0,
                 });
             }
+            arms.push(StrategyArmStats {
+                name: "macro-splice".to_owned(),
+                kind: StrategyKind::MacroSplice { swarm: false },
+                pulls: 0,
+                discoveries: 0,
+                milestones: 0,
+                guidance_gains: 0,
+                failures: 0,
+                reward_sum: 0.0,
+            });
+            arms.push(StrategyArmStats {
+                name: "nst".to_owned(),
+                kind: StrategyKind::Ngram {
+                    order: 3,
+                    swarm: false,
+                },
+                pulls: 0,
+                discoveries: 0,
+                milestones: 0,
+                guidance_gains: 0,
+                failures: 0,
+                reward_sum: 0.0,
+            });
         }
         if config.lookahead_samples > 0 && config.lookahead_percent > 0 {
             let h = config.lookahead_horizon.max(1);
@@ -2173,7 +2472,13 @@ impl StrategyBandit {
         Self { arms }
     }
 
-    fn select(&mut self, use_lookahead: bool, allow_swarm: bool) -> (usize, StrategyKind) {
+    fn select(
+        &mut self,
+        use_lookahead: bool,
+        allow_swarm: bool,
+        has_macros: bool,
+        has_ngrams: bool,
+    ) -> (usize, StrategyKind) {
         let eligible: Vec<usize> = self
             .arms
             .iter()
@@ -2181,6 +2486,12 @@ impl StrategyBandit {
             .filter(|(_, arm)| match arm.kind {
                 StrategyKind::Lookahead { .. } => use_lookahead,
                 StrategyKind::Sticky { swarm, .. } => !use_lookahead && (allow_swarm || !swarm),
+                StrategyKind::MacroSplice { swarm } => {
+                    !use_lookahead && has_macros && (allow_swarm || !swarm)
+                }
+                StrategyKind::Ngram { swarm, .. } => {
+                    !use_lookahead && has_ngrams && (allow_swarm || !swarm)
+                }
             })
             .map(|(idx, _)| idx)
             .collect();
@@ -2216,7 +2527,7 @@ impl StrategyBandit {
         new_milestones: u64,
         new_guidance: u64,
         failed: bool,
-    ) {
+    ) -> f64 {
         let arm = &mut self.arms[idx];
         arm.discoveries += new_cells;
         arm.milestones += new_milestones;
@@ -2228,7 +2539,9 @@ impl StrategyBandit {
             + (new_milestones.min(2) as f64) * 0.45
             + (new_guidance.min(2) as f64) * 0.35
             + if failed { 0.75 } else { 0.0 };
-        arm.reward_sum += raw.min(1.0);
+        let reward = raw.min(1.0);
+        arm.reward_sum += reward;
+        reward
     }
 
     fn into_stats(self) -> Vec<StrategyArmStats> {

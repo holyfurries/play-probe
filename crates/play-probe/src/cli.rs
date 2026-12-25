@@ -277,6 +277,16 @@ pub struct CellSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MacroSummary {
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub source_cell: Option<u64>,
+    pub discoveries: u64,
+    pub uses: u64,
+    pub reward_sum: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExplorationSummary {
     pub waves_run: usize,
     pub branches_run: usize,
@@ -288,6 +298,12 @@ pub struct ExplorationSummary {
     pub lookahead_probes: u64,
     #[serde(default)]
     pub nemesis_injections: u64,
+    #[serde(default)]
+    pub macros_discovered: usize,
+    #[serde(default)]
+    pub macro_invocations: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_macros: Vec<MacroSummary>,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
@@ -2263,6 +2279,18 @@ where
         });
     }
 
+    let top_macros = report
+        .discovered_macros
+        .iter()
+        .map(|m| MacroSummary {
+            actions: m.actions.iter().map(|a| format!("{a:?}")).collect(),
+            source_cell: m.source_cell,
+            discoveries: m.discoveries,
+            uses: m.uses,
+            reward_sum: m.reward_sum,
+        })
+        .collect();
+
     let exploration = ExplorationSummary {
         waves_run: report.waves_run,
         branches_run: report.branches_run,
@@ -2271,6 +2299,9 @@ where
         snapshot_restores: report.snapshot_restores,
         lookahead_probes: report.lookahead_probes,
         nemesis_injections: report.nemesis_injections,
+        macros_discovered: report.macros_discovered,
+        macro_invocations: report.macro_invocations,
+        top_macros,
         elapsed_ms: report.elapsed_ms,
         corpus_traces: report.corpus.traces_loaded,
         corpus_cells_seeded: report.corpus.cells_seeded,
@@ -2981,6 +3012,12 @@ fn print_run_result(
         }
         if exp.nemesis_injections > 0 {
             extras.push(format!("{} nemesis faults", exp.nemesis_injections));
+        }
+        if exp.macros_discovered > 0 {
+            extras.push(format!(
+                "{} macros ({} uses)",
+                exp.macros_discovered, exp.macro_invocations
+            ));
         }
         if extras.is_empty() {
             println!(
