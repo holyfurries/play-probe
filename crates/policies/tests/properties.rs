@@ -1832,4 +1832,42 @@ fn macro_harvesting_and_nst_discover_multi_step_combo_deterministically() {
             .any(|s| s.name == "nst" && s.pulls > 0),
         "expected nst arm to be scheduled"
     );
+
+    // Warm-starting from a 1-stage corpus trace must immediately seed MacroLibrary + NgramTable
+    // before wave 0 and stay deterministic across prefix, serial, and parallel workers.
+    use play_probe_policies::explore::{
+        CorpusTrace, explore_snapshotted_with_corpus, explore_with_corpus,
+    };
+    let seed_corpus = vec![CorpusTrace {
+        seed: 0,
+        fault_mask: 0,
+        fault_schedule: Vec::new(),
+        actions: vec![Verb::Setup, Verb::Strike, Verb::Finisher],
+    }];
+    let mut corpus_cfg = cfg;
+    corpus_cfg.branches = 32;
+    corpus_cfg.workers = 1;
+    let corpus_prefix =
+        explore_with_corpus::<ComboLockEnv, _>(&corpus_cfg, &seed_corpus, check).unwrap();
+    corpus_cfg.workers = 4;
+    let corpus_snap =
+        explore_snapshotted_with_corpus::<ComboLockEnv, _>(&corpus_cfg, &seed_corpus, check)
+            .unwrap();
+    assert!(
+        corpus_snap.corpus.macros_seeded >= 1,
+        "expected corpus ingestion to seed at least one combo macro"
+    );
+    assert_eq!(
+        corpus_prefix.corpus.macros_seeded,
+        corpus_snap.corpus.macros_seeded
+    );
+    assert_eq!(
+        corpus_prefix.macros_discovered,
+        corpus_snap.macros_discovered
+    );
+    assert_eq!(corpus_prefix.cells.len(), corpus_snap.cells.len());
+    assert!(
+        corpus_snap.milestone_witnesses.contains_key("stage_4"),
+        "expected corpus-seeded macro/NST run to solve all 4 stages in 32 branches"
+    );
 }

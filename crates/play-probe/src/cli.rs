@@ -10,10 +10,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use play_probe_core::{
     Assertions, CampaignConfig, DivergenceReport, Environment, Episode, FaultChange,
-    GuidanceDirection, MinimizedFailure, Outcome, PropertyKind, Snapshot,
-    apply_fault_changes_at_step, find_divergence_decision_snapshotted,
+    GuidanceDirection, MinimizedFailure, Outcome, PropertyKind, SimplifiedWitness, Snapshot,
+    WitnessGoal, apply_fault_changes_at_step, find_divergence_decision_snapshotted,
     find_divergence_decision_with_schedule, minimize_failing_trace,
     minimize_failing_trace_snapshotted, replay_checked_with_schedule, run_campaign_parallel_with,
+    simplify_witness, simplify_witness_snapshotted,
 };
 use play_probe_policies::explore::{
     CorpusTrace, ExploreConfig, ExploreError, ExploreReport, GuidanceWitness, StrategyArmStats,
@@ -310,6 +311,8 @@ pub struct ExplorationSummary {
     pub corpus_traces: usize,
     #[serde(default)]
     pub corpus_cells_seeded: usize,
+    #[serde(default)]
+    pub corpus_macros_seeded: usize,
     #[serde(default)]
     pub corpus_truncated: usize,
     #[serde(default)]
@@ -1027,6 +1030,27 @@ enum Command {
         #[arg(long, default_value_t = 16)]
         blame_lookback: usize,
     },
+    /// Simplify a passing witness trace (trim tail, delete redundant chunks, and replace
+    /// non-essential actions with the lowest-cost canonical verb) while preserving milestones.
+    Simplify {
+        /// Path to a saved passing trace JSON file.
+        trace: PathBuf,
+        /// Output path for the simplified trace JSON (defaults to `<trace>.simplified.json`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Maximum simplification probe attempts.
+        #[arg(long, default_value_t = 96)]
+        attempts: usize,
+        /// Specific `sometimes` milestone(s) to preserve (defaults to every milestone hit by the trace).
+        #[arg(long = "marker")]
+        markers: Vec<String>,
+        /// Also preserve at least the original trace's final `env.score()`.
+        #[arg(long)]
+        preserve_score: bool,
+        /// Disable snapshot fast-path during simplification (forces prefix replay).
+        #[arg(long)]
+        no_snapshots: bool,
+    },
     /// Time-travel to a step in a saved trace, inspect state, and optionally test counterfactual actions.
     Inspect {
         /// Path to a saved trace JSON file.
@@ -1168,6 +1192,21 @@ trait TriageOps<E: Environment> {
     where
         E::Action: PartialEq,
         F: FnMut(&E, &mut Assertions);
+
+    #[allow(clippy::too_many_arguments)]
+    fn simplify_witness<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        goal: &WitnessGoal,
+        max_attempts: usize,
+        check: &mut F,
+    ) -> Option<SimplifiedWitness<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions);
 }
 
 struct NoSnapTriage;
@@ -1218,6 +1257,31 @@ impl<E: Environment> TriageOps<E> for NoSnapTriage {
             check,
         )
     }
+
+    fn simplify_witness<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        goal: &WitnessGoal,
+        max_attempts: usize,
+        check: &mut F,
+    ) -> Option<SimplifiedWitness<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions),
+    {
+        simplify_witness::<E, F>(
+            seed,
+            fault_mask,
+            fault_schedule,
+            actions,
+            goal,
+            max_attempts,
+            check,
+        )
+    }
 }
 
 struct SnapTriage;
@@ -1265,6 +1329,31 @@ impl<E: Snapshot> TriageOps<E> for SnapTriage {
             fault_schedule,
             actions,
             max_lookback,
+            check,
+        )
+    }
+
+    fn simplify_witness<F>(
+        &self,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        goal: &WitnessGoal,
+        max_attempts: usize,
+        check: &mut F,
+    ) -> Option<SimplifiedWitness<E::Action>>
+    where
+        E::Action: PartialEq,
+        F: FnMut(&E, &mut Assertions),
+    {
+        simplify_witness_snapshotted::<E, F>(
+            seed,
+            fault_mask,
+            fault_schedule,
+            actions,
+            goal,
+            max_attempts,
             check,
         )
     }
@@ -1722,6 +1811,38 @@ where
             triage_ops,
             check,
         ),
+        Command::Simplify {
+            trace,
+            out,
+            attempts,
+            markers,
+            preserve_score,
+            no_snapshots,
+        } => {
+            if no_snapshots {
+                execute_simplify::<E, NoSnapTriage, F>(
+                    meta,
+                    &trace,
+                    out.as_deref(),
+                    attempts,
+                    markers,
+                    preserve_score,
+                    &NoSnapTriage,
+                    check,
+                )
+            } else {
+                execute_simplify::<E, T, F>(
+                    meta,
+                    &trace,
+                    out.as_deref(),
+                    attempts,
+                    markers,
+                    preserve_score,
+                    triage_ops,
+                    check,
+                )
+            }
+        }
         Command::Inspect {
             trace,
             at,
@@ -2305,6 +2426,7 @@ where
         elapsed_ms: report.elapsed_ms,
         corpus_traces: report.corpus.traces_loaded,
         corpus_cells_seeded: report.corpus.cells_seeded,
+        corpus_macros_seeded: report.corpus.macros_seeded,
         corpus_truncated: report.corpus.truncated_traces,
         strategy_stats: report.strategy_stats,
         cells_discovered: report.cells.len(),
@@ -3045,8 +3167,11 @@ fn print_run_result(
         }
         if exp.corpus_traces > 0 {
             println!(
-                "CORPUS: loaded {} trace(s), seeded {} cell(s) ({} truncated)",
-                exp.corpus_traces, exp.corpus_cells_seeded, exp.corpus_truncated
+                "CORPUS: loaded {} trace(s), seeded {} cell(s), {} macro(s) ({} truncated)",
+                exp.corpus_traces,
+                exp.corpus_cells_seeded,
+                exp.corpus_macros_seeded,
+                exp.corpus_truncated
             );
         }
     }
@@ -3405,6 +3530,121 @@ where
         saved.seed,
         format_fault_mask(saved.fault_mask, &catalog),
         outcome.trace.steps
+    );
+    exit_code::PASS
+}
+
+fn simplified_path(trace_path: &Path) -> PathBuf {
+    let stem = trace_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("trace");
+    trace_path.with_file_name(format!("{stem}.simplified.json"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_simplify<E, T, F>(
+    meta: &AdapterMeta,
+    trace_path: &Path,
+    out_path: Option<&Path>,
+    max_attempts: usize,
+    markers: Vec<String>,
+    preserve_score: bool,
+    triage_ops: &T,
+    check: &F,
+) -> i32
+where
+    E: Environment,
+    E::Action: Serialize + DeserializeOwned + PartialEq,
+    T: TriageOps<E>,
+    F: Fn(&E, &mut Assertions),
+{
+    let saved: SavedTrace<E::Action> = match load_saved_trace(meta, trace_path) {
+        Ok(saved) => saved,
+        Err(code) => return code,
+    };
+    let mut check_mut = |env: &E, assertions: &mut Assertions| check(env, assertions);
+    let base = replay_checked_with_schedule::<E, _>(
+        saved.seed,
+        saved.fault_mask,
+        &saved.fault_schedule,
+        &saved.actions,
+        &mut check_mut,
+    );
+    if let Some(bad_step) = base.illegal_action_at_step {
+        eprintln!(
+            "DIVERGENCE: recorded action at step {bad_step} is not legal in seed {}",
+            saved.seed
+        );
+        return exit_code::REPLAY_DIVERGENCE;
+    }
+    if base.failed() {
+        eprintln!(
+            "runner error: {} fails `always` assertions ({}); use `replay --minimize` for failures",
+            trace_path.display(),
+            base.failed_assertions.join(", ")
+        );
+        return exit_code::ASSERTION_FAILED;
+    }
+    if saved.final_hash != 0 && base.final_hash != saved.final_hash {
+        eprintln!(
+            "DIVERGENCE: seed {} final hash {:#018x} != recorded {:#018x}",
+            saved.seed, base.final_hash, saved.final_hash
+        );
+        return exit_code::REPLAY_DIVERGENCE;
+    }
+
+    let goal = WitnessGoal {
+        required_milestones: markers,
+        guidance_floor: None,
+        min_score: preserve_score.then_some(base.trace.terminal_score),
+        preserve_outcome: true,
+    };
+    let Some(simplified) = triage_ops.simplify_witness(
+        saved.seed,
+        saved.fault_mask,
+        &saved.fault_schedule,
+        &saved.actions,
+        &goal,
+        max_attempts,
+        &mut check_mut,
+    ) else {
+        eprintln!(
+            "runner error: trace {} did not satisfy simplification goal",
+            trace_path.display()
+        );
+        return exit_code::RUNNER_ERROR;
+    };
+
+    let dest = out_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| simplified_path(trace_path));
+    let out_trace = SavedTrace {
+        schema_version: SCHEMA_VERSION,
+        game_name: meta.game_name.clone(),
+        game_version: meta.game_version.clone(),
+        adapter_version: meta.adapter_version.clone(),
+        seed: simplified.seed,
+        fault_mask: simplified.fault_mask,
+        fault_schedule: simplified.fault_schedule,
+        first_failing_step: None,
+        failed_assertions: Vec::new(),
+        final_hash: simplified.final_hash,
+        actions: simplified.actions,
+    };
+    if let Err(err) = write_json(&dest, &out_trace) {
+        eprintln!("runner error: failed to write {}: {err}", dest.display());
+        return exit_code::RUNNER_ERROR;
+    }
+    println!(
+        "SIMPLIFIED: {} (steps {} -> {}, action_cost {} -> {}, simplified {} action(s), hash {:#018x})",
+        dest.display(),
+        simplified.original_steps,
+        simplified.simplified_steps,
+        simplified.original_action_cost,
+        simplified.simplified_action_cost,
+        simplified.actions_simplified,
+        simplified.final_hash
     );
     exit_code::PASS
 }

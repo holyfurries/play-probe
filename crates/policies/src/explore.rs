@@ -327,6 +327,8 @@ pub struct CorpusStats {
     pub traces_loaded: usize,
     pub steps_replayed: u64,
     pub cells_seeded: usize,
+    #[serde(default)]
+    pub macros_seeded: usize,
     pub truncated_traces: usize,
 }
 
@@ -811,6 +813,7 @@ where
         corpus,
         config,
         reuse_via_reset,
+        include_default_arms,
         rewind,
         start,
         check,
@@ -819,6 +822,8 @@ where
         &mut milestone_witnesses,
         &mut guidance_witnesses,
         &mut merged_assertions,
+        &mut macro_library,
+        &mut ngram_table,
         &mut episodes,
         &mut failing_traces,
     );
@@ -1166,6 +1171,7 @@ fn ingest_corpus<E, R, S, F>(
     corpus: &[CorpusTrace<E::Action>],
     config: &ExploreConfig,
     reuse_via_reset: bool,
+    include_default_arms: bool,
     rewind: &R,
     start: &S,
     check: &F,
@@ -1174,6 +1180,8 @@ fn ingest_corpus<E, R, S, F>(
     milestone_witnesses: &mut BTreeMap<String, MilestoneWitness<E::Action>>,
     guidance_witnesses: &mut BTreeMap<String, GuidanceWitness<E::Action>>,
     merged_assertions: &mut Assertions,
+    macro_library: &mut MacroLibrary<E::Action>,
+    ngram_table: &mut NgramTable,
     episodes: &mut Vec<Episode<E::Action>>,
     failing_traces: &mut Vec<Trace<E::Action>>,
 ) -> CorpusStats
@@ -1243,6 +1251,9 @@ where
         let mut applied_schedule: Vec<FaultChange> = Vec::new();
         let mut active_fault_mask = trace.fault_mask;
         let mut total_action_cost = 0_u64;
+        let mut trace_cells: Vec<Option<u64>> =
+            Vec::with_capacity(trace.actions.len().min(config.max_steps_per_episode));
+        let mut breakthrough_steps: Vec<(usize, f64)> = Vec::new();
 
         for action in trace.actions.iter().take(config.max_steps_per_episode) {
             if env.is_terminal() {
@@ -1266,6 +1277,7 @@ where
                 truncated = true;
                 break;
             }
+            trace_cells.push(env.coverage_cell());
             total_action_cost =
                 total_action_cost.saturating_add(u64::from(env.action_cost(action)));
             env.step(action);
@@ -1322,8 +1334,12 @@ where
                     &assertions,
                     rewind,
                 );
+                let was_new_cell = !archive.contains_key(&cand.key);
                 if merge_candidate(archive, snapshots, cand) {
                     stats.cells_seeded += 1;
+                    if was_new_cell {
+                        breakthrough_steps.push((step, 0.7));
+                    }
                 }
                 last_archived_step = Some(step);
             }
@@ -1353,16 +1369,56 @@ where
                 &assertions,
                 rewind,
             );
+            let was_new_cell = !archive.contains_key(&cand.key);
             if merge_candidate(archive, snapshots, cand) {
                 stats.cells_seeded += 1;
+                if was_new_cell {
+                    breakthrough_steps.push((final_step, 0.7));
+                }
             }
         }
 
         for witness in witnesses.drain(..) {
-            merge_witness(milestone_witnesses, witness);
+            let w_step = witness.step;
+            if merge_witness(milestone_witnesses, witness) {
+                breakthrough_steps.push((w_step, 1.0));
+            }
         }
         for gw in trace_guidance_witnesses.drain(..) {
-            merge_guidance_witness(guidance_witnesses, gw);
+            let gw_step = gw.step;
+            let is_progress_signal = !matches!(
+                assertions.properties().get(&gw.name).map(|p| p.kind),
+                Some(PropertyKind::Always)
+            );
+            if merge_guidance_witness(guidance_witnesses, gw) && is_progress_signal {
+                breakthrough_steps.push((gw_step, 0.8));
+            }
+        }
+
+        if has_always_failure(&assertions) {
+            breakthrough_steps.push((final_step, 1.0));
+        }
+        if include_default_arms && !actions.is_empty() {
+            for &(bt_step, credit) in &breakthrough_steps {
+                if let Some((slice, source_cell)) =
+                    extract_breakthrough_segment(&actions, 0, &trace_cells, bt_step)
+                {
+                    macro_library.record_breakthrough(slice, source_cell, credit);
+                }
+            }
+            let corpus_reward = if !breakthrough_steps.is_empty() {
+                0.8
+            } else {
+                0.3
+            };
+            ngram_table.record_branch(
+                [None, None],
+                &actions,
+                &trace_cells,
+                0,
+                &breakthrough_steps,
+                corpus_reward,
+            );
         }
 
         if has_always_failure(&assertions) {
@@ -1385,6 +1441,9 @@ where
     }
 
     prune_archive(archive, snapshots, config.max_cells);
+    macro_library.prune();
+    ngram_table.prune();
+    stats.macros_seeded = macro_library.len();
     stats
 }
 

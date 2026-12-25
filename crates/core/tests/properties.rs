@@ -715,3 +715,158 @@ fn temporal_assertions_match_reference_models(tc: TestCase) {
     nan_a.always_non_decreasing("mono", f64::NAN);
     assert!(!nan_a.properties()["mono"].is_satisfied());
 }
+
+#[test]
+fn simplify_witness_trims_deletes_and_replaces_identically_with_and_without_snapshots() {
+    use play_probe_core::{
+        Outcome, Snapshot, WitnessGoal, replay_checked_with_schedule, simplify_witness,
+        simplify_witness_snapshotted,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        Idle,
+        SwingAir,
+        HitEnemy,
+        WalkDoor,
+    }
+
+    /// Room where HitEnemy kills the enemy at step 0, door unlocks at step 4 (so steps 1..4
+    /// must wait 3 ticks without deletion), and WalkDoor at step 4+ wins. Extra SwingAir
+    /// steps during waiting must be replaced with Idle, and trailing actions after winning
+    /// (or redundant detours before HitEnemy) must be trimmed/deleted.
+    #[derive(Clone, Debug)]
+    struct TimedWitnessEnv {
+        steps: usize,
+        enemy_dead_at: Option<usize>,
+        won: bool,
+    }
+
+    impl Environment for TimedWitnessEnv {
+        type Action = Act;
+
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                steps: 0,
+                enemy_dead_at: None,
+                won: false,
+            }
+        }
+
+        fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+            if self.won {
+                return;
+            }
+            out.extend_from_slice(&[Act::Idle, Act::SwingAir, Act::HitEnemy, Act::WalkDoor]);
+        }
+
+        fn action_cost(&self, action: &Self::Action) -> u32 {
+            match action {
+                Act::Idle => 0,
+                Act::WalkDoor => 1,
+                Act::HitEnemy => 2,
+                Act::SwingAir => 8,
+            }
+        }
+
+        fn step(&mut self, action: &Self::Action) {
+            self.steps += 1;
+            match action {
+                Act::HitEnemy if self.enemy_dead_at.is_none() => {
+                    self.enemy_dead_at = Some(self.steps);
+                }
+                Act::WalkDoor
+                    if self
+                        .enemy_dead_at
+                        .is_some_and(|t| self.steps.saturating_sub(t) >= 3) =>
+                {
+                    self.won = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.won
+        }
+
+        fn outcome(&self) -> Outcome {
+            if self.won {
+                Outcome::Win
+            } else {
+                Outcome::Interrupted
+            }
+        }
+
+        fn score(&self) -> f64 {
+            f64::from(u8::from(self.enemy_dead_at.is_some())) * 10.0
+                + f64::from(u8::from(self.won)) * 100.0
+        }
+
+        fn state_hash(&self) -> u64 {
+            ((self.steps as u64) << 8)
+                | ((self.enemy_dead_at.unwrap_or(0) as u64) << 1)
+                | u64::from(self.won)
+        }
+    }
+
+    impl Snapshot for TimedWitnessEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let noisy = vec![
+        Act::SwingAir,
+        Act::SwingAir,
+        Act::HitEnemy,
+        Act::SwingAir,
+        Act::SwingAir,
+        Act::WalkDoor,
+    ];
+    let mut check = |env: &TimedWitnessEnv, a: &mut Assertions| {
+        a.always("steps_bounded", env.steps <= 32);
+        a.sometimes("enemy_killed", env.enemy_dead_at.is_some());
+        a.sometimes("room_cleared", env.won);
+    };
+    let goal = WitnessGoal::preserve_all();
+
+    let plain = simplify_witness::<TimedWitnessEnv, _>(0, 0, &[], &noisy, &goal, 64, &mut check)
+        .expect("plain witness simplifier must succeed");
+    let snap = simplify_witness_snapshotted::<TimedWitnessEnv, _>(
+        0,
+        0,
+        &[],
+        &noisy,
+        &goal,
+        64,
+        &mut check,
+    )
+    .expect("snapshotted witness simplifier must succeed");
+
+    assert_eq!(snap.actions, plain.actions);
+    assert_eq!(snap.final_hash, plain.final_hash);
+    assert_eq!(snap.simplified_action_cost, plain.simplified_action_cost);
+    assert_eq!(snap.attempts, plain.attempts);
+
+    // Leading SwingAir steps are deleted, waiting SwingAir steps become Idle.
+    assert_eq!(
+        snap.actions,
+        vec![Act::HitEnemy, Act::Idle, Act::Idle, Act::WalkDoor]
+    );
+    assert_eq!(snap.original_steps, 6);
+    assert_eq!(snap.simplified_steps, 4);
+    assert_eq!(snap.original_action_cost, 35);
+    assert_eq!(snap.simplified_action_cost, 3);
+    assert_eq!(snap.outcome, Outcome::Win);
+
+    let replayed =
+        replay_checked_with_schedule::<TimedWitnessEnv, _>(0, 0, &[], &snap.actions, &mut check);
+    assert!(replayed.illegal_action_at_step.is_none());
+    assert!(!replayed.failed());
+    assert_eq!(replayed.final_hash, snap.final_hash);
+}

@@ -2638,3 +2638,670 @@ where
         steps_scanned,
     })
 }
+
+/// Preservation constraints for simplifying a passing milestone or guidance witness.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WitnessGoal {
+    /// Required `sometimes` milestones that must still be hit.
+    /// When empty, preserves every `sometimes` milestone hit by the original trace.
+    pub required_milestones: Vec<String>,
+    /// Optional guidance watermark `(name, direction, min_best)` that must remain met.
+    pub guidance_floor: Option<(String, GuidanceDirection, f64)>,
+    /// Optional minimum final `env.score()` to preserve.
+    pub min_score: Option<f64>,
+    /// Require the simplified trace to end with the same [`Outcome`].
+    pub preserve_outcome: bool,
+}
+
+impl WitnessGoal {
+    /// Preserve every `sometimes` milestone hit by the original trace and its [`Outcome`].
+    pub fn preserve_all() -> Self {
+        Self {
+            required_milestones: Vec::new(),
+            guidance_floor: None,
+            min_score: None,
+            preserve_outcome: true,
+        }
+    }
+}
+
+/// Result of simplifying a passing witness trace (tail trim + chunk deletion + canonical substitution).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SimplifiedWitness<A> {
+    pub seed: u64,
+    pub fault_mask: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_schedule: Vec<FaultChange>,
+    pub original_steps: usize,
+    pub original_action_cost: u64,
+    pub simplified_steps: usize,
+    pub simplified_action_cost: u64,
+    pub actions_simplified: usize,
+    pub attempts: usize,
+    pub outcome: Outcome,
+    pub terminal_score: f64,
+    pub final_hash: u64,
+    pub reached: Vec<String>,
+    pub actions: Vec<A>,
+}
+
+struct WitnessPrefixSnap<S> {
+    state: S,
+    assertions: Assertions,
+    action_cost: u64,
+    non_canonical: usize,
+}
+
+trait WitnessRewind<E: Environment> {
+    type Snap;
+
+    fn capture_prefixes(
+        &self,
+        env: &mut E,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        check: &mut dyn FnMut(&E, &mut Assertions),
+    ) -> Vec<WitnessPrefixSnap<Self::Snap>>;
+
+    fn restore(&self, env: &mut E, snap: &Self::Snap);
+
+    fn supported(&self) -> bool;
+}
+
+struct NoWitnessSnap;
+
+impl<E: Environment> WitnessRewind<E> for NoWitnessSnap {
+    type Snap = ();
+
+    fn capture_prefixes(
+        &self,
+        _env: &mut E,
+        _seed: u64,
+        _fault_mask: u64,
+        _fault_schedule: &[FaultChange],
+        _actions: &[E::Action],
+        _check: &mut dyn FnMut(&E, &mut Assertions),
+    ) -> Vec<WitnessPrefixSnap<Self::Snap>> {
+        Vec::new()
+    }
+
+    fn restore(&self, _env: &mut E, _snap: &Self::Snap) {}
+
+    fn supported(&self) -> bool {
+        false
+    }
+}
+
+struct UseWitnessSnap;
+
+impl<E: Snapshot> WitnessRewind<E> for UseWitnessSnap
+where
+    E::Action: PartialEq,
+{
+    type Snap = E::State;
+
+    fn capture_prefixes(
+        &self,
+        env: &mut E,
+        seed: u64,
+        fault_mask: u64,
+        fault_schedule: &[FaultChange],
+        actions: &[E::Action],
+        check: &mut dyn FnMut(&E, &mut Assertions),
+    ) -> Vec<WitnessPrefixSnap<Self::Snap>> {
+        env.reset(seed, fault_mask);
+        let mut assertions = Assertions::default();
+        assertions.at_step(0);
+        check(env, &mut assertions);
+        let mut snaps = Vec::with_capacity(actions.len());
+        let mut legal = Vec::new();
+        let mut cost = 0_u64;
+        let mut non_canonical = 0_usize;
+        for (idx, act) in actions.iter().enumerate() {
+            snaps.push(WitnessPrefixSnap {
+                state: env.save_snapshot(),
+                assertions: assertions.clone(),
+                action_cost: cost,
+                non_canonical,
+            });
+            if env.is_terminal() || !apply_fault_changes_at_step(env, fault_schedule, idx) {
+                break;
+            }
+            legal.clear();
+            env.legal_actions(&mut legal);
+            if !legal.contains(act) {
+                break;
+            }
+            if canonical_action_index(env, &legal).is_some_and(|ci| &legal[ci] != act) {
+                non_canonical += 1;
+            }
+            cost = cost.saturating_add(u64::from(env.action_cost(act)));
+            env.step(act);
+            assertions.at_step(idx + 1);
+            check(env, &mut assertions);
+        }
+        snaps
+    }
+
+    fn restore(&self, env: &mut E, snap: &Self::Snap) {
+        env.restore_snapshot(snap);
+    }
+
+    fn supported(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WitnessEval<A> {
+    actions: Vec<A>,
+    action_cost: u64,
+    non_canonical: usize,
+    outcome: Outcome,
+    score: f64,
+    final_hash: u64,
+    reached: Vec<String>,
+    guidance: BTreeMap<String, GuidanceStats>,
+    failed_always: bool,
+    illegal: bool,
+    first_goal_step: Option<usize>,
+}
+
+fn step_satisfies_goal<E: Environment>(
+    env: &E,
+    assertions: &Assertions,
+    target_milestones: &[String],
+    target_outcome: Outcome,
+    goal: &WitnessGoal,
+) -> bool {
+    if total_always_failures(assertions) > 0 {
+        return false;
+    }
+    for marker in target_milestones {
+        if !assertions.first_hits().contains_key(marker) {
+            return false;
+        }
+    }
+    if goal.preserve_outcome && env.outcome() != target_outcome {
+        return false;
+    }
+    if let Some((ref name, dir, floor)) = goal.guidance_floor {
+        let ok = assertions
+            .guidance()
+            .get(name)
+            .is_some_and(|stats| stats.best.is_finite() && !dir.is_better(floor, stats.best));
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(min_score) = goal.min_score {
+        let score = env.score();
+        if !score.is_finite() || score < min_score {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_witness_trace<E, R, F>(
+    env: &mut E,
+    rewind: &R,
+    prefix_snaps: &[WitnessPrefixSnap<R::Snap>],
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    start: usize,
+    replace_window: Option<(usize, usize)>,
+    track_goal: Option<(&[String], Outcome, &WitnessGoal)>,
+    check: &mut F,
+) -> WitnessEval<E::Action>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    R: WitnessRewind<E>,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut legal = Vec::new();
+    let mut executed = Vec::with_capacity(actions.len());
+    let (mut assertions, mut cost, mut non_canonical, loop_start) =
+        if rewind.supported() && start < prefix_snaps.len() {
+            let snap = &prefix_snaps[start];
+            rewind.restore(env, &snap.state);
+            executed.extend_from_slice(&actions[..start]);
+            (
+                snap.assertions.clone(),
+                snap.action_cost,
+                snap.non_canonical,
+                start,
+            )
+        } else {
+            env.reset(seed, fault_mask);
+            let mut a = Assertions::default();
+            a.at_step(0);
+            check(env, &mut a);
+            (a, 0_u64, 0_usize, 0_usize)
+        };
+
+    let mut illegal = false;
+    let mut first_goal_step = if loop_start == 0
+        && let Some((ms, out, goal)) = track_goal
+        && step_satisfies_goal(env, &assertions, ms, out, goal)
+    {
+        Some(0)
+    } else {
+        None
+    };
+
+    for (offset, recorded) in actions[loop_start..].iter().enumerate() {
+        let idx = loop_start + offset;
+        if env.is_terminal() {
+            break;
+        }
+        if !apply_fault_changes_at_step(env, fault_schedule, idx) {
+            illegal = true;
+            break;
+        }
+        legal.clear();
+        env.legal_actions(&mut legal);
+        let chosen = if let Some((w_start, w_end)) = replace_window
+            && (w_start..w_end).contains(&idx)
+        {
+            let Some(ci) = canonical_action_index(env, &legal) else {
+                illegal = true;
+                break;
+            };
+            legal[ci].clone()
+        } else {
+            if !legal.contains(recorded) {
+                illegal = true;
+                break;
+            }
+            recorded.clone()
+        };
+        if canonical_action_index(env, &legal).is_some_and(|ci| legal[ci] != chosen) {
+            non_canonical += 1;
+        }
+        cost = cost.saturating_add(u64::from(env.action_cost(&chosen)));
+        env.step(&chosen);
+        executed.push(chosen);
+        assertions.at_step(executed.len());
+        check(env, &mut assertions);
+        if total_always_failures(&assertions) > 0 {
+            break;
+        }
+        if first_goal_step.is_none()
+            && let Some((ms, out, goal)) = track_goal
+            && step_satisfies_goal(env, &assertions, ms, out, goal)
+        {
+            first_goal_step = Some(executed.len());
+        }
+    }
+
+    let failed_always = total_always_failures(&assertions) > 0;
+    let reached = assertions.first_hits().keys().cloned().collect();
+    let guidance = assertions.guidance().clone();
+    WitnessEval {
+        actions: executed,
+        action_cost: cost,
+        non_canonical,
+        outcome: env.outcome(),
+        score: env.score(),
+        final_hash: env.state_hash(),
+        reached,
+        guidance,
+        failed_always,
+        illegal,
+        first_goal_step,
+    }
+}
+
+fn eval_satisfies_goal<A>(
+    eval: &WitnessEval<A>,
+    target_milestones: &[String],
+    target_outcome: Outcome,
+    goal: &WitnessGoal,
+) -> bool {
+    if eval.illegal || eval.failed_always {
+        return false;
+    }
+    for marker in target_milestones {
+        if !eval.reached.iter().any(|r| r == marker) {
+            return false;
+        }
+    }
+    if goal.preserve_outcome && eval.outcome != target_outcome {
+        return false;
+    }
+    if let Some((ref name, dir, floor)) = goal.guidance_floor {
+        let ok = eval
+            .guidance
+            .get(name)
+            .is_some_and(|stats| stats.best.is_finite() && !dir.is_better(floor, stats.best));
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(min_score) = goal.min_score
+        && (!eval.score.is_finite() || eval.score < min_score)
+    {
+        return false;
+    }
+    true
+}
+
+/// Post-hoc bounded simplifier for passing milestone and guidance witnesses.
+///
+/// 1. Trims trailing steps after `goal` is already satisfied.
+/// 2. Delta-debugs (deletes) redundant action chunks while preserving `goal`.
+/// 3. Replaces non-essential action windows with the lowest-cost canonical verb
+///    (`legal[canonical_action_index]`, e.g. `Idle`) without biasing live search.
+pub fn simplify_witness<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    goal: &WitnessGoal,
+    max_attempts: usize,
+    check: &mut F,
+) -> Option<SimplifiedWitness<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    simplify_witness_inner::<E, NoWitnessSnap, F>(
+        &NoWitnessSnap,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        goal,
+        max_attempts,
+        check,
+    )
+}
+
+/// Snapshot-accelerated variant of [`simplify_witness`] producing identical
+/// results with O(1) prefix restores.
+pub fn simplify_witness_snapshotted<E, F>(
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    goal: &WitnessGoal,
+    max_attempts: usize,
+    check: &mut F,
+) -> Option<SimplifiedWitness<E::Action>>
+where
+    E: Snapshot,
+    E::Action: PartialEq,
+    F: FnMut(&E, &mut Assertions),
+{
+    simplify_witness_inner::<E, UseWitnessSnap, F>(
+        &UseWitnessSnap,
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        goal,
+        max_attempts,
+        check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simplify_witness_inner<E, R, F>(
+    rewind: &R,
+    seed: u64,
+    fault_mask: u64,
+    fault_schedule: &[FaultChange],
+    actions: &[E::Action],
+    goal: &WitnessGoal,
+    max_attempts: usize,
+    check: &mut F,
+) -> Option<SimplifiedWitness<E::Action>>
+where
+    E: Environment,
+    E::Action: PartialEq,
+    R: WitnessRewind<E>,
+    F: FnMut(&E, &mut Assertions),
+{
+    let mut env = E::from_seed_with_faults(seed, fault_mask);
+    let base = eval_witness_trace(
+        &mut env,
+        &NoWitnessSnap,
+        &[],
+        seed,
+        fault_mask,
+        fault_schedule,
+        actions,
+        0,
+        None,
+        None,
+        check,
+    );
+    if base.illegal || base.failed_always {
+        return None;
+    }
+    let target_milestones = if goal.required_milestones.is_empty() {
+        base.reached.clone()
+    } else {
+        goal.required_milestones.clone()
+    };
+    let target_outcome = base.outcome;
+    if !eval_satisfies_goal(&base, &target_milestones, target_outcome, goal) {
+        return None;
+    }
+
+    let original_steps = base.actions.len();
+    let original_action_cost = base.action_cost;
+    let mut best = base;
+    let mut best_schedule = trim_schedule(fault_schedule, best.actions.len());
+    let mut attempts = 0_usize;
+
+    // Stage 1: trim trailing actions once the goal is already satisfied.
+    if attempts < max_attempts && !best.actions.is_empty() {
+        let scanned = eval_witness_trace(
+            &mut env,
+            &NoWitnessSnap,
+            &[],
+            seed,
+            fault_mask,
+            &best_schedule,
+            &best.actions,
+            0,
+            None,
+            Some((&target_milestones, target_outcome, goal)),
+            check,
+        );
+        if let Some(early_step) = scanned.first_goal_step
+            && early_step < best.actions.len()
+        {
+            attempts += 1;
+            let trimmed_sched = trim_schedule(&best_schedule, early_step);
+            let cand = eval_witness_trace(
+                &mut env,
+                &NoWitnessSnap,
+                &[],
+                seed,
+                fault_mask,
+                &trimmed_sched,
+                &best.actions[..early_step],
+                0,
+                None,
+                None,
+                check,
+            );
+            if eval_satisfies_goal(&cand, &target_milestones, target_outcome, goal)
+                && cand.actions.len() < best.actions.len()
+            {
+                best = cand;
+                best_schedule = trim_schedule(&trimmed_sched, best.actions.len());
+            }
+        }
+    }
+
+    // Reserve ~65% of remaining budget for Stage 3 canonical action substitution so
+    // real-time traces that resist deletion still lose superfluous swings/inputs.
+    let remaining = max_attempts.saturating_sub(attempts);
+    let stage2_limit = if remaining >= 8 {
+        attempts + (remaining * 35) / 100
+    } else {
+        max_attempts
+    };
+
+    let mut prefix_snaps = if rewind.supported() {
+        rewind.capture_prefixes(
+            &mut env,
+            seed,
+            fault_mask,
+            &best_schedule,
+            &best.actions,
+            check,
+        )
+    } else {
+        Vec::new()
+    };
+
+    // Stage 2: delta-debugging chunk deletion.
+    let mut chunk_size = best.actions.len().div_ceil(2);
+    while chunk_size >= 1 && attempts < stage2_limit {
+        let mut improved = false;
+        let mut start = 0;
+        while start < best.actions.len() && attempts < stage2_limit {
+            let end = (start + chunk_size).min(best.actions.len());
+            let mut candidate = Vec::with_capacity(best.actions.len() - (end - start));
+            candidate.extend_from_slice(&best.actions[..start]);
+            candidate.extend_from_slice(&best.actions[end..]);
+            let cand_sched =
+                remap_schedule_after_delete(&best_schedule, start, end, candidate.len());
+            attempts += 1;
+            let res = eval_witness_trace(
+                &mut env,
+                rewind,
+                &prefix_snaps,
+                seed,
+                fault_mask,
+                &cand_sched,
+                &candidate,
+                start,
+                None,
+                None,
+                check,
+            );
+            if eval_satisfies_goal(&res, &target_milestones, target_outcome, goal)
+                && res.actions.len() < best.actions.len()
+                && res.action_cost <= best.action_cost
+            {
+                best = res;
+                best_schedule = trim_schedule(&cand_sched, best.actions.len());
+                if rewind.supported() {
+                    prefix_snaps = rewind.capture_prefixes(
+                        &mut env,
+                        seed,
+                        fault_mask,
+                        &best_schedule,
+                        &best.actions,
+                        check,
+                    );
+                }
+                improved = true;
+                break;
+            }
+            start = end;
+        }
+        if !improved {
+            if chunk_size == 1 {
+                break;
+            }
+            chunk_size /= 2;
+        }
+    }
+
+    // Stage 3: replace non-essential windows with canonical lowest-cost verb (`Idle`).
+    let mut canonical =
+        compute_canonical_flags(&mut env, seed, fault_mask, &best_schedule, &best.actions);
+    let initial_non_canonical = canonical.iter().filter(|&&c| !c).count();
+    let mut chunk_size = best.actions.len().div_ceil(2);
+    while chunk_size >= 1 && attempts < max_attempts {
+        let mut improved = false;
+        let mut start = 0;
+        while start < best.actions.len() && attempts < max_attempts {
+            let end = (start + chunk_size).min(best.actions.len());
+            if canonical[start..end].iter().all(|&c| c) {
+                start = end;
+                continue;
+            }
+            attempts += 1;
+            let res = eval_witness_trace(
+                &mut env,
+                rewind,
+                &prefix_snaps,
+                seed,
+                fault_mask,
+                &best_schedule,
+                &best.actions,
+                start,
+                Some((start, end)),
+                None,
+                check,
+            );
+            if eval_satisfies_goal(&res, &target_milestones, target_outcome, goal)
+                && (res.action_cost, res.non_canonical, res.actions.len())
+                    < (best.action_cost, best.non_canonical, best.actions.len())
+            {
+                best = res;
+                best_schedule = trim_schedule(&best_schedule, best.actions.len());
+                if rewind.supported() {
+                    prefix_snaps = rewind.capture_prefixes(
+                        &mut env,
+                        seed,
+                        fault_mask,
+                        &best_schedule,
+                        &best.actions,
+                        check,
+                    );
+                }
+                canonical = compute_canonical_flags(
+                    &mut env,
+                    seed,
+                    fault_mask,
+                    &best_schedule,
+                    &best.actions,
+                );
+                improved = true;
+                break;
+            }
+            start = end;
+        }
+        if !improved {
+            if chunk_size == 1 {
+                break;
+            }
+            chunk_size /= 2;
+        }
+    }
+    let final_non_canonical = canonical.iter().filter(|&&c| !c).count();
+    let actions_simplified = initial_non_canonical.saturating_sub(final_non_canonical);
+
+    Some(SimplifiedWitness {
+        seed,
+        fault_mask,
+        fault_schedule: best_schedule,
+        original_steps,
+        original_action_cost,
+        simplified_steps: best.actions.len(),
+        simplified_action_cost: best.action_cost,
+        actions_simplified,
+        attempts,
+        outcome: best.outcome,
+        terminal_score: best.score,
+        final_hash: best.final_hash,
+        reached: best.reached,
+        actions: best.actions,
+    })
+}

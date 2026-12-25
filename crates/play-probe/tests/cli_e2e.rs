@@ -1049,3 +1049,141 @@ fn named_fault_catalog_nemesis_and_fault_stripping_triage_end_to_end() {
     let _ = fs::remove_dir_all(&run_dir);
     let _ = fs::remove_dir_all(&exp_dir);
 }
+
+#[test]
+fn cli_simplify_preserves_milestones_and_reduces_action_cost() {
+    use play_probe::{Environment, Outcome, Snapshot};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    enum Act {
+        Idle,
+        Spam,
+        Key,
+        Door,
+    }
+
+    #[derive(Clone)]
+    struct SimplifyEnv {
+        has_key: bool,
+        opened: bool,
+        steps: usize,
+    }
+
+    impl Environment for SimplifyEnv {
+        type Action = Act;
+
+        fn from_seed(_seed: u64) -> Self {
+            Self {
+                has_key: false,
+                opened: false,
+                steps: 0,
+            }
+        }
+
+        fn legal_actions(&self, out: &mut Vec<Self::Action>) {
+            if self.opened {
+                return;
+            }
+            out.extend_from_slice(&[Act::Idle, Act::Spam, Act::Key, Act::Door]);
+        }
+
+        fn action_cost(&self, action: &Self::Action) -> u32 {
+            match action {
+                Act::Idle => 0,
+                Act::Key | Act::Door => 1,
+                Act::Spam => 10,
+            }
+        }
+
+        fn step(&mut self, action: &Self::Action) {
+            self.steps += 1;
+            match action {
+                Act::Key => self.has_key = true,
+                Act::Door if self.has_key => self.opened = true,
+                _ => {}
+            }
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.opened
+        }
+
+        fn outcome(&self) -> Outcome {
+            if self.opened {
+                Outcome::Win
+            } else {
+                Outcome::Interrupted
+            }
+        }
+
+        fn score(&self) -> f64 {
+            if self.opened { 10.0 } else { 0.0 }
+        }
+
+        fn state_hash(&self) -> u64 {
+            ((self.steps as u64) << 2) | (u64::from(self.has_key) << 1) | u64::from(self.opened)
+        }
+    }
+
+    impl Snapshot for SimplifyEnv {
+        type State = Self;
+        fn save_snapshot(&self) -> Self::State {
+            self.clone()
+        }
+        fn restore_snapshot(&mut self, state: &Self::State) {
+            *self = state.clone();
+        }
+    }
+
+    let dir = temp_out_dir("cli-simplify");
+    fs::create_dir_all(&dir).unwrap();
+    let trace_path = dir.join("witness.json");
+    let out_path = dir.join("witness.clean.json");
+    let adapter_meta = AdapterMeta::new("simplify-demo", "0.1.0");
+    let check = |env: &SimplifyEnv, a: &mut Assertions| {
+        a.sometimes("got_key", env.has_key);
+        a.sometimes("opened", env.opened);
+    };
+
+    let saved = SavedTrace {
+        schema_version: 1,
+        game_name: adapter_meta.game_name.clone(),
+        game_version: adapter_meta.game_version.clone(),
+        adapter_version: adapter_meta.adapter_version.clone(),
+        seed: 0,
+        fault_mask: 0,
+        fault_schedule: Vec::new(),
+        first_failing_step: None,
+        failed_assertions: Vec::new(),
+        final_hash: 0,
+        actions: vec![Act::Spam, Act::Key, Act::Spam, Act::Spam, Act::Door],
+    };
+    fs::write(&trace_path, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+
+    let code = run_snapshot_cli_from::<SimplifyEnv, _>(
+        args(&[
+            "play-probe",
+            "simplify",
+            trace_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--preserve-score",
+        ]),
+        adapter_meta.clone(),
+        check,
+    );
+    assert_eq!(code, exit_code::PASS);
+
+    let clean: SavedTrace<Act> =
+        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(clean.actions, vec![Act::Key, Act::Door]);
+
+    let replay_code = run_snapshot_cli_from::<SimplifyEnv, _>(
+        args(&["play-probe", "replay", out_path.to_str().unwrap()]),
+        adapter_meta,
+        check,
+    );
+    assert_eq!(replay_code, exit_code::PASS);
+
+    let _ = fs::remove_dir_all(&dir);
+}
